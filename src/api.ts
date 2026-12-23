@@ -3,7 +3,7 @@ import {TORRENT_MIME} from '../shared/torrent-file'
 export type Profile = { id:number; name:string; avatar:string; color:string; max_age:number; is_admin:number }
 export type Media = { id:number; title:string; kind:'movie'|'series'; series_title?:string; season?:number; episode?:number; year:number; duration:number; age_rating:number; genres:string[]; overview:string; poster?:string; backdrop?:string; path?:string; disk_offline?:number; reason?:string; position?:number; completed?:boolean }
 export type TrackChoice = {id:string; language:string; title:string}
-export type MediaTracks = {audio:TrackChoice[]; subtitles:TrackChoice[]}
+export type MediaTracks = {audio:TrackChoice[]; subtitles:TrackChoice[]; mode?:'direct'|'remux'|'transcode'}
 export type EpisodeLink = { id:number; title:string; season?:number; episode?:number }
 export type SeriesGroup = { id:string; title:string; year:number; age_rating:number; genres:string[]; overview:string; poster?:string; backdrop?:string; seasons:number[]; episodes:Media[] }
 export type Recommendation = { id:string; title:string; kind:'movie'|'series'; year:number; genres:string[]; overview:string; poster?:string; backdrop?:string; age_rating:number; score:number; reason:string; available:boolean; localMediaId?:number; source:'library'|'tmdb' }

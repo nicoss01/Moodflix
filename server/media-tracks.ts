@@ -3,7 +3,7 @@ import fs from 'node:fs/promises'
 import path from 'node:path'
 import {promisify} from 'node:util'
 import {db} from './db.js'
-import type {Track} from './video-stream.js'
+import {playbackMode, type Track} from './video-stream.js'
 
 const run = promisify(execFile)
 type Probe = {tracks: Track[]; duration: number}
@@ -52,7 +52,7 @@ export async function mediaTracks(file: string) {
     const label = base.slice(stem.length + 1)
     subtitles.push({id: 'file-' + name, language: language(label.split('.')[0]), title: label || 'SRT'})
   }
-  return {audio, subtitles}
+  return {audio, subtitles, mode:playbackMode(file,tracks)}
 }
 
 export async function subtitlesVtt(file: string, id: string) {

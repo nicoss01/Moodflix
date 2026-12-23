@@ -204,7 +204,7 @@ app.get('/api/media/:id/stream', async (req, res) => {
   const tracks = await inspectFile(item.path).then(info => info.tracks).catch(() => [])
   const audio = z.coerce.number().int().nonnegative().default(0).parse(req.query.audio)
   if (audio > 0 && audio >= tracks.filter(t => t.codec_type === 'audio').length) return res.status(400).json({error:'Piste audio indisponible.'})
-  const args = streamArguments(item.path, start, tracks, audio)
+  const args = streamArguments(item.path, start, tracks, audio, req.query.quality === 'compact')
   if (res.destroyed) return
   if (!args) return streamMediaFile(req, res, item.path)
 
@@ -234,6 +234,7 @@ app.get('/api/media/:id/raw', (req, res) => {
   if (!item?.path || !fs.existsSync(item.path)) return res.status(404).json({ error: 'Fichier indisponible' })
   return streamMediaFile(req,res,item.path)
 })
+app.post('/api/playback/activity', (_req,res) => { touchPlayback(); res.sendStatus(204) })
 app.put('/api/progress', (req, res) => {
   touchPlayback()
   const data = z.object({ profileId: z.number().int(), mediaId: z.number().int(), position: z.number().nonnegative(), completed: z.boolean().default(false) }).parse(req.body)
@@ -422,7 +423,7 @@ let lastFullScan = 0
 let observed = ''
 const known = new Map<string,string>()
 const refreshLibrary = async () => {
-  if (checkingDisks || isLibraryScanRunning()) return
+  if (checkingDisks || isLibraryScanRunning() || isPlaybackActive()) return
   checkingDisks = true
   try {
     const drives = process.platform === 'linux' ? await detectDrives() : []
@@ -435,7 +436,7 @@ const refreshLibrary = async () => {
     for (const dir of known.keys()) if (!mounted.has(dir)) known.delete(dir)
     if (isPlaybackActive() || !isUiIdle()) return
     if (Date.now() - lastFullScan >= 6 * 3600000) {
-      await scanLibraries([...mounted.keys()])
+      await scanLibraries([...mounted.keys()],false,true)
       lastFullScan = Date.now()
       for (const [dir,device] of mounted) known.set(dir,device)
       return

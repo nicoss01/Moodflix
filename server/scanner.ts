@@ -3,6 +3,7 @@ import path from 'node:path'
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 import {inspectFile} from './media-tracks.js'
+import {isPlaybackActive} from './playback-state.js'
 import { db, getSetting } from './db.js'
 import { cacheArtwork, lookupOmdb } from './omdb.js'
 
@@ -20,7 +21,12 @@ export function isVideoCandidate(filename:string){
   return VIDEO_EXTENSIONS.has(path.extname(filename).toLowerCase())
 }
 
-async function walk(dir:string,files:string[]=[],onFound?:(count:number)=>void, unreadable:string[]=[]):Promise<string[]>{
+async function waitForPlayback() {
+  while (isPlaybackActive()) await new Promise(resolve => setTimeout(resolve,2000))
+}
+
+async function walk(dir:string,files:string[]=[],onFound?:(count:number)=>void, unreadable:string[]=[],background=false):Promise<string[]>{
+  if (background && isPlaybackActive()) await waitForPlayback()
   let entries:fs.Dirent[]
   try{entries=await fs.promises.readdir(dir,{withFileTypes:true})}catch{
     try{const stat=await fs.promises.stat(dir);if(stat.isFile()&&isVideoCandidate(dir)){files.push(dir);onFound?.(files.length)}else if(stat.isDirectory())unreadable.push(dir)}catch{unreadable.push(dir)}
@@ -28,7 +34,7 @@ async function walk(dir:string,files:string[]=[],onFound?:(count:number)=>void, 
   }
   for(const entry of entries){
     const full=path.join(dir,entry.name)
-    if(entry.isDirectory()&&!SKIPPED_DIRECTORIES.has(entry.name.toLowerCase()))await walk(full,files,onFound,unreadable)
+    if(entry.isDirectory()&&!SKIPPED_DIRECTORIES.has(entry.name.toLowerCase()))await walk(full,files,onFound,unreadable,background)
     else if(entry.isFile()&&isVideoCandidate(entry.name)){files.push(full);onFound?.(files.length)}
     if(files.length&&files.length%50===0)await new Promise<void>(resolve=>setImmediate(resolve))
   }
@@ -116,7 +122,7 @@ function reconcileAvailability(directories:string[],scannedFiles:string[],unread
   db.transaction(()=>{for(const id of ids)update.run(id)})()
 }
 
-async function scanDirectories(directories:string[],onProgress?:(progress:ScanProgress)=>void,lockAcquired=false,forceProbe=false){
+async function scanDirectories(directories:string[],onProgress?:(progress:ScanProgress)=>void,lockAcquired=false,forceProbe=false,background=false){
   if(!lockAcquired){
     if(scanRunning)throw new Error('Une analyse de la médiathèque est déjà en cours.')
     scanRunning=true
@@ -125,7 +131,7 @@ async function scanDirectories(directories:string[],onProgress?:(progress:ScanPr
     let discovered=0
     onProgress?.({phase:'discovering',current:0,total:0,percent:0,found:0,enriched:0})
     const files:string[]=[], unreadable:string[]=[]
-    for(const directory of directories)await walk(directory,files,count=>{discovered=count;onProgress?.({phase:'discovering',current:count,total:0,percent:0,found:count,enriched:0})},unreadable)
+    for(const directory of directories)await walk(directory,files,count=>{discovered=count;onProgress?.({phase:'discovering',current:count,total:0,percent:0,found:count,enriched:0})},unreadable,background)
     const upsert=db.prepare(`INSERT INTO media(path,title,kind,series_title,season,episode,year,duration,genres,overview,available,file_size,file_mtime)
       VALUES(@path,@title,@kind,@seriesTitle,@season,@episode,@year,@duration,'[]','',1,@fileSize,@fileMtime)
       ON CONFLICT(path) DO UPDATE SET available=1,disk_offline=0,title=CASE WHEN media.overview='' THEN excluded.title ELSE media.title END,kind=excluded.kind,series_title=COALESCE(media.series_title,excluded.series_title),season=excluded.season,episode=excluded.episode,year=COALESCE(excluded.year,media.year),duration=excluded.duration,file_size=excluded.file_size,file_mtime=excluded.file_mtime`)
@@ -135,6 +141,7 @@ async function scanDirectories(directories:string[],onProgress?:(progress:ScanPr
     const updatePoster=db.prepare('UPDATE media SET poster=? WHERE path=?')
     let enriched=0,current=0,found=0
     for(const file of files){
+      if (background && isPlaybackActive()) await waitForPlayback()
       const identity=parseMediaName(file)
       let latest:ScanProgress['latest']
       try{
@@ -161,6 +168,7 @@ async function scanDirectories(directories:string[],onProgress?:(progress:ScanPr
     }
     // Ne retire les anciens médias qu'après une analyse complète. La bibliothèque
     // reste ainsi visible pendant le parcours d'un disque externe volumineux.
+    if (background && isPlaybackActive()) await waitForPlayback()
     if (process.platform === 'linux') {
       // Recheck the mount table before marking files missing after a long USB scan.
       try { updateUsbPresence(await detectDrives()) }
@@ -183,11 +191,11 @@ export function uniqueScanDirectories(candidates:string[]){
   return unique.filter(directory=>!unique.some(parent=>parent!==directory&&directory.startsWith(parent+path.sep)))
 }
 
-export async function scanLibraries(extraDirs:string[]=[],force=false){
+export async function scanLibraries(extraDirs:string[]=[],force=false,background=false){
   const configured=getSetting('MEDIA_DIRS','/srv/media,/media,/mnt').split(',').map(value=>value.trim()).filter(Boolean)
   const downloadDirectory=getSetting('DOWNLOAD_DIR','/srv/media/downloads').trim()
   const directories=uniqueScanDirectories([...configured,downloadDirectory,...extraDirs])
-  return scanDirectories(directories,undefined,false,force)
+  return scanDirectories(directories,undefined,false,force,background)
 }
 
 export async function forceReindexLibraries(){
@@ -199,7 +207,7 @@ export async function forceReindexLibraries(){
 export async function scanDownloadedContent(contentPath:string){
   const resolved=path.resolve(contentPath)
   await fs.promises.access(resolved,fs.constants.R_OK)
-  return scanDirectories([resolved])
+  return scanDirectories([resolved],undefined,false,false,true)
 }
 
 export async function scanDrive(device:string,onProgress?:(progress:ScanProgress)=>void){
@@ -228,5 +236,5 @@ export function updateUsbPresence(drives: DriveInfo[]) {
 }
 
 export async function scanMountedDrive(mountpoint:string) {
-  return scanDirectories([mountpoint])
+  return scanDirectories([mountpoint],undefined,false,false,true)
 }

@@ -236,3 +236,10 @@ button:focus-visible,a:focus-visible,input:focus-visible,select:focus-visible,[d
 .torrent-file-upload button:disabled { opacity:.65; }
 .torrent-file-upload p { margin:10px 0 0; overflow-wrap:anywhere; }
 .torrent-file-upload [role="alert"] { color:#ffb6bd; }
+.manage-users-link,.profiles-back {
+  display:inline-flex; align-items:center; gap:12px; min-height:48px; padding:12px 18px;
+  background:#1b3044; color:white; border:1px solid #52677e; border-radius:10px;
+  font-weight:700; text-decoration:none;
+}
+.manage-users-link svg,.profiles-back svg { width:20px; }
+.profiles-back { margin-left:auto; }

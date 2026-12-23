@@ -3,7 +3,7 @@ import {StoragePanel} from './StoragePanel'
 import {MAX_TORRENT_BYTES} from '../shared/torrent-file'
 import {startTransition, useEffect, useMemo, useRef, useState} from 'react'
 import {createPortal} from 'react-dom'
-import {Routes, Route, useLocation, useNavigate, NavLink, Navigate} from 'react-router-dom'
+import {Routes, Route, useOutlet, useLocation, useNavigate, NavLink, Navigate} from 'react-router-dom'
 import {ArrowLeft, Check, ChevronDown, ChevronLeft, ChevronRight, CircleUserRound, Dice5, Download, Eye, EyeOff, Film, Gamepad2, Gauge, GitCommitHorizontal, HardDrive, Headphones, Home, Info, Keyboard, LoaderCircle, Menu, MonitorCog, Pause, PawPrint, Play, Plus, Power, QrCode, RefreshCw, Rocket, Search, Send, Settings, ShieldCheck, SkipBack, SkipForward, Sparkles, Star, Trash2, TriangleAlert, Tv, Upload, UserPlus, UserRound, Volume2, VolumeX, X} from 'lucide-react'
 import {api, type DriveInfo, type DriveScan, type EpisodeLink, type Media, type MediaTracks, type TrackChoice, type OmdbTestResult, type Profile, type ProfilePreferences, type QbitTestResult, type Recommendation, type SeriesGroup, type TorrentJob, type TorrentResult, type TorznabTestResult, type UpdateStatus} from './api'
 
@@ -308,7 +308,9 @@ function App() {
         />
         <Route path="/torrent-search" element={<TorrentRemoteSearch />} />
         <Route path="/recommendation-preferences" element={<RecommendationPreferencesPage />} />
-        <Route path="/settings" element={<SettingsScreen />} />
+        <Route path="/settings" element={<SettingsScreen />}>
+          <Route path="profiles" element={<ProfileSettingsPage />} />
+        </Route>
         <Route path="/watch/:id" element={<Player key={pathname} profile={profile} />} />
         <Route path="*" element={<Navigate to="/" replace />} />
       </Routes>
@@ -563,7 +565,7 @@ function Profiles({onChoose}: {onChoose: (p: Profile) => void}) {
             <b>Invité</b>
           </button>
         </div>
-        <button data-focus className="ghost-pill" onClick={() => nav('/settings')}>
+        <button data-focus className="ghost-pill" onClick={() => nav('/settings/profiles', {state:{from:'/profiles'}})}>
           <Settings /> Gérer les profils
         </button>
       </section>
@@ -717,7 +719,7 @@ function ProfileSwitcher({profile, onChoose}: {profile: Profile | null; onChoose
                   {item.id === profile?.id && <Check />}
                 </button>
               ))}
-              <NavLink data-focus to="/profiles">
+              <NavLink data-focus to="/settings/profiles">
                 <Settings /> Gérer les profils
               </NavLink>
             </div>
@@ -2314,6 +2316,9 @@ function Player({profile}: {profile: Profile | null}) {
       next: EpisodeLink | null
     }>({previous: null, next: null})
   const [tracks,setTracks] = useState<MediaTracks>({audio:[],subtitles:[]})
+  const [compact,setCompact] = useState(false)
+  const stalls = useRef<number[]>([])
+  const direct = tracks.mode === 'direct'
   const [audio,setAudio] = useState('0'), [subtitle,setSubtitle] = useState('')
   const [trackMenu,setTrackMenu] = useState(false), [trackNotice,setTrackNotice] = useState('')
   const [ready,setReady] = useState(false)
@@ -2355,7 +2360,7 @@ function Player({profile}: {profile: Profile | null}) {
       setItem(next)
       const [progress, choices] = await Promise.all([
         profile ? api.progress(profile.id,+id).catch(() => null) : Promise.resolve({position:0,completed:false}),
-        next.path ? api.tracks(id) : Promise.resolve({audio:[],subtitles:[]}),
+        next.path ? api.tracks(id) : Promise.resolve<MediaTracks>({audio:[],subtitles:[]}),
       ])
       if (!active) return
       setTracks(choices)
@@ -2374,7 +2379,7 @@ function Player({profile}: {profile: Profile | null}) {
       const resume = retryPosition.current ?? (progress && !progress.completed ? Math.min(progress.position,Math.max(0,next.duration-1)) : 0)
       retryPosition.current = null
       positionRef.current = resume
-      setPlaybackStart(resume)
+      setPlaybackStart(choices.mode === 'direct' ? 0 : resume)
       setTime(resume)
       setDuration(next.duration > 0 ? next.duration : 1)
       setReady(true)
@@ -2396,6 +2401,7 @@ function Player({profile}: {profile: Profile | null}) {
     let timer: ReturnType<typeof setTimeout>
     const reveal = () => {
       setShowUi(true)
+      setTime(Math.floor(positionRef.current))
       clearTimeout(timer)
       if (playing && !trackMenu && !playbackError) timer = setTimeout(() => setShowUi(false), 5000)
     }
@@ -2410,6 +2416,14 @@ function Player({profile}: {profile: Profile | null}) {
       window.removeEventListener('pointerdown', reveal)
     }
   }, [playing, id, trackMenu, playbackError])
+  useEffect(() => {
+    if (!playing) return
+    // Buffered playback can outlive the HTTP stream, even without a profile.
+    const pulse = () => { void fetch('/api/playback/activity',{method:'POST'}).catch(() => {}) }
+    pulse()
+    const timer = setInterval(pulse,15000)
+    return () => clearInterval(timer)
+  }, [playing])
   const toggle = () => {
     const v = video.current
     if (!v) return
@@ -2453,6 +2467,8 @@ function Player({profile}: {profile: Profile | null}) {
   )
   const format = (v: number) => new Date(Math.max(0, Number.isFinite(v) ? v : 0) * 1000).toISOString().slice(v >= 3600 ? 11 : 14, 19)
   const loaded = (v: HTMLVideoElement) => {
+    stalls.current = []
+    if (direct && positionRef.current > 0) v.currentTime = positionRef.current
     v.muted = muted
     if (v.volume === 0) v.volume = 1
     setPlaybackError(false)
@@ -2463,7 +2479,7 @@ function Player({profile}: {profile: Profile | null}) {
   const updateTime = (v: HTMLVideoElement) => {
     const current = playbackStart + (Number.isFinite(v.currentTime) ? v.currentTime : 0)
     positionRef.current = current
-    setTime(current)
+    if (showUi) setTime(Math.floor(current))
     const total = duration > 1 ? duration : item?.duration || 0,
       remaining = total - current
     if (item?.kind === 'series' && neighbors.next && remaining > 0 && remaining <= 10) setNextIn(Math.max(1, Math.ceil(remaining)))
@@ -2485,13 +2501,28 @@ function Player({profile}: {profile: Profile | null}) {
     const relative = next - playbackStart
     const buffered = v && Array.from({length: v.buffered.length}, (_, i) => i)
       .some(i => relative >= v.buffered.start(i) && relative < v.buffered.end(i))
-    if (v && buffered) v.currentTime = relative
+    if (direct) {
+      if (v && v.readyState >= 1) v.currentTime = next
+    } else if (v && buffered) v.currentTime = relative
     else setPlaybackStart(next)
     positionRef.current = next
     openedSaved.current = false
     setTime(next)
     setNextIn(null)
     setShowUi(true)
+  }
+  const onWaiting = (v: HTMLVideoElement) => {
+    if (tracks.mode !== 'transcode' || compact || v.paused || v.seeking || v.currentTime < 1) return
+    const now = performance.now()
+    stalls.current = stalls.current.filter(t => now - t < 45000)
+    if (now - (stalls.current.at(-1) ?? -Infinity) < 1000) return
+    stalls.current.push(now)
+    if (stalls.current.length >= 3) {
+      const current = playbackStart + v.currentTime
+      positionRef.current = current
+      setPlaybackStart(current)
+      setCompact(true)
+    }
   }
   const ended = () => {
     finished.current = true
@@ -2513,7 +2544,7 @@ function Player({profile}: {profile: Profile | null}) {
   const progress = Math.min(100, Math.max(0, (time / Math.max(1, duration)) * 100))
   return createPortal(
     <main className="player" style={mediaArt(item?.backdrop || item?.poster || 'gradient:interstellar')}>
-      {ready && !resumeFailed && item?.path && <video key={`${id}:${playbackStart}:${audio}:${attempt}`} ref={video} onError={() => {setPlaying(false); setPlaybackError(true)}} src={`/api/media/${id}/stream?start=${playbackStart}&audio=${audio}`} playsInline onLoadedMetadata={(e) => loaded(e.currentTarget)} onVolumeChange={(e) => setMuted(e.currentTarget.muted || e.currentTarget.volume === 0)} onPlay={() => setPlaying(true)} onPause={() => setPlaying(false)} onTimeUpdate={(e) => updateTime(e.currentTarget)} onEnded={ended}>
+      {ready && !resumeFailed && item?.path && <video key={`${id}:${playbackStart}:${audio}:${attempt}`} ref={video} onError={() => {setPlaying(false); setPlaybackError(true)}} src={direct ? `/api/media/${id}/raw` : `/api/media/${id}/stream?start=${playbackStart}&audio=${audio}${compact ? '&quality=compact' : ''}`} preload="auto" onWaiting={e => onWaiting(e.currentTarget)} playsInline onLoadedMetadata={(e) => loaded(e.currentTarget)} onVolumeChange={(e) => setMuted(e.currentTarget.muted || e.currentTarget.volume === 0)} onPlay={() => setPlaying(true)} onPause={() => setPlaying(false)} onTimeUpdate={(e) => updateTime(e.currentTarget)} onEnded={ended}>
         {subtitle && <track key={subtitle} kind="subtitles" default src={'/api/media/'+id+'/subtitles?track='+encodeURIComponent(subtitle)}
           onError={() => setTrackNotice('Sous-titres indisponibles. Essayez une autre piste.')}
           onLoad={event => {
@@ -2557,7 +2588,7 @@ function Player({profile}: {profile: Profile | null}) {
               onKeyDown={(event) => {
                 if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') {
                   event.preventDefault()
-                  seekTo(time + (event.key === 'ArrowRight' ? 10 : -10))
+                  seekTo(positionRef.current + (event.key === 'ArrowRight' ? 10 : -10))
                 }
               }}
               onChange={(e) => seekTo(+e.target.value)}
@@ -3444,7 +3475,29 @@ function SystemPanel() {
   )
 }
 
+function ProfileSettingsPage() {
+  const {search,state} = useLocation()
+  const nav = useNavigate()
+  const back = () => state?.fromSettings || state?.from === '/profiles' ? nav(-1) : nav('/settings'+search,{replace:true})
+  return <main className="settings-page">
+    <header>
+      <Logo compact />
+      <h1>Gestion des utilisateurs</h1>
+      <button className="profiles-back" data-focus onClick={back}><ArrowLeft/> Retour</button>
+    </header>
+    <ProfileManager/>
+  </main>
+}
+
 function SettingsScreen() {
+  const profilesPage = useOutlet()
+  const usersLink = useRef<HTMLAnchorElement>(null)
+  const wasManagingUsers = useRef(false)
+  const managingUsers = Boolean(profilesPage)
+  useEffect(() => {
+    if (!managingUsers && wasManagingUsers.current) usersLink.current?.focus()
+    wasManagingUsers.current = managingUsers
+  }, [managingUsers])
   const onboarding = new URLSearchParams(location.search).get('onboarding') === '1'
   const [settings, setSettings] = useState<Record<string, string>>({}),
     [qr, setQr] = useState<{url: string; qr: string} | null>(null),
@@ -3530,6 +3583,7 @@ function SettingsScreen() {
       setTestingQbit(false)
     }
   }
+  if (profilesPage) return profilesPage
   return (
     <main className="settings-page">
       <header>
@@ -3552,7 +3606,9 @@ function SettingsScreen() {
         </div>
       ) : (
         <>
-          <ProfileManager />
+          <NavLink ref={usersLink} data-focus className="manage-users-link" to={'/settings/profiles' + (onboarding ? '?onboarding=1' : '')} state={{fromSettings:true}}>
+            <UserRound/> Gérer les utilisateurs <ChevronRight/>
+          </NavLink>
           <StoragePanel />
           <UpdatePanel />
           {!onboarding && <SystemPanel />}
