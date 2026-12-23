@@ -230,6 +230,7 @@ enable_services() {
   sudo systemctl enable moodflix.service moodflix-kiosk.service moodflix-qbittorrent.service
   sudo systemctl restart moodflix-qbittorrent.service
   configure_qbittorrent_credentials
+  rm -f "$APP_DIR/.moodflix-releases/active.json"
   sudo systemctl restart moodflix.service
 }
 

@@ -1,38 +1,26 @@
-import {execFile} from 'node:child_process'
-import {promisify} from 'node:util'
 import path from 'node:path'
 
-const probe = promisify(execFile)
-
-type Track = {
+export type Track = {
+  index?: number
   codec_type?: string
   codec_name?: string
   pix_fmt?: string
   width?: number
   height?: number
   disposition?: {attached_pic?: number}
-}
-
-export async function inspectTracks(file: string): Promise<Track[]> {
-  try {
-    const {stdout} = await probe('ffprobe', [
-      '-v', 'error', '-show_entries', 'stream=codec_type,codec_name,pix_fmt,width,height:stream_disposition=attached_pic', '-of', 'json', file,
-    ], {timeout: 8000})
-    return JSON.parse(stdout).streams || []
-  } catch {
-    return []
-  }
+  tags?: {language?: string; title?: string}
 }
 
 // A null plan serves the original file with byte-range support.
-export function streamArguments(file: string, start: number, tracks: Track[]): string[] | null {
+export function streamArguments(file: string, start: number, tracks: Track[], audioIndex = 0): string[] | null {
   const video = tracks.find(track => track.codec_type === 'video' && !track.disposition?.attached_pic)
-  const audio = tracks.find(track => track.codec_type === 'audio')
+  const audioTracks = tracks.filter(track => track.codec_type === 'audio')
+  const audio = audioTracks[audioIndex]
   const h264 = video?.codec_name === 'h264' && ['yuv420p', 'yuvj420p'].includes(video.pix_fmt || '') &&
     (video.width ?? Infinity) <= 1920 && (video.height ?? Infinity) <= 1088
   const mp4Audio = !audio || audio.codec_name === 'aac' || audio.codec_name === 'mp3'
   const extension = path.extname(file).toLowerCase()
-  if (start === 0) {
+  if (start === 0 && audioIndex === 0 && audioTracks.length <= 1) {
     if (['.mp4', '.m4v'].includes(extension) && h264 && mp4Audio) return null
     if (extension === '.webm' && ['vp8', 'vp9', 'av1'].includes(video?.codec_name || '') &&
         (!audio || ['opus', 'vorbis'].includes(audio.codec_name || ''))) return null
@@ -48,7 +36,7 @@ export function streamArguments(file: string, start: number, tracks: Track[]): s
   const copyAudio = audio?.codec_name === 'aac' && (start === 0 || h264)
   return [
     '-hide_banner', '-loglevel', 'error', ...seekArgs, '-i', file,
-    '-map', '0:V:0', '-map', '0:a:0?', '-sn', '-dn', ...videoArgs,
+    '-map', '0:V:0', '-map', `0:a:${audioIndex}?`, '-sn', '-dn', ...videoArgs,
     ...(copyAudio ? ['-c:a', 'copy'] : ['-c:a', 'aac', '-ac', '2', '-b:a', '192k']),
     '-avoid_negative_ts', 'make_zero', '-movflags', 'frag_keyframe+empty_moov+default_base_moof',
     '-frag_duration', '1000000', '-f', 'mp4', 'pipe:1',

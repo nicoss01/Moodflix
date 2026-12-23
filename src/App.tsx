@@ -1,8 +1,11 @@
+import {trackCardPosition} from './card-position'
+import {StoragePanel} from './StoragePanel'
+import {MAX_TORRENT_BYTES} from '../shared/torrent-file'
 import {startTransition, useEffect, useMemo, useRef, useState} from 'react'
 import {createPortal} from 'react-dom'
 import {Routes, Route, useLocation, useNavigate, NavLink, Navigate} from 'react-router-dom'
 import {ArrowLeft, Check, ChevronDown, ChevronLeft, ChevronRight, CircleUserRound, Dice5, Download, Eye, EyeOff, Film, Gamepad2, Gauge, GitCommitHorizontal, HardDrive, Headphones, Home, Info, Keyboard, LoaderCircle, Menu, MonitorCog, Pause, PawPrint, Play, Plus, Power, QrCode, RefreshCw, Rocket, Search, Send, Settings, ShieldCheck, SkipBack, SkipForward, Sparkles, Star, Trash2, TriangleAlert, Tv, Upload, UserPlus, UserRound, Volume2, VolumeX, X} from 'lucide-react'
-import {api, type DriveInfo, type DriveScan, type EpisodeLink, type Media, type OmdbTestResult, type Profile, type ProfilePreferences, type QbitTestResult, type Recommendation, type SeriesGroup, type TorrentJob, type TorrentResult, type TorznabTestResult, type UpdateStatus} from './api'
+import {api, type DriveInfo, type DriveScan, type EpisodeLink, type Media, type MediaTracks, type TrackChoice, type OmdbTestResult, type Profile, type ProfilePreferences, type QbitTestResult, type Recommendation, type SeriesGroup, type TorrentJob, type TorrentResult, type TorznabTestResult, type UpdateStatus} from './api'
 
 const art: Record<string, string> = {
   'gradient:sand': 'linear-gradient(135deg,#bc5b20,#321509 62%,#090d13)',
@@ -69,6 +72,7 @@ function useRemoteNavigation() {
     navigate = useNavigate()
   useEffect(() => {
     window.scrollTo({top: 0, left: 0, behavior: 'auto'})
+    const stopTracking = trackCardPosition()
     const activeModal = () => [...document.querySelectorAll<HTMLElement>('[data-tv-modal]')].find((element) => !element.classList.contains('modal-wrap') || element.classList.contains('open')) || null
     const focusFirst = () => {
       if (document.activeElement === document.body) navigationControls(activeModal() || document)[0]?.focus()
@@ -209,12 +213,13 @@ function useRemoteNavigation() {
       }
     }
     return () => {
+      stopTracking()
       clearTimeout(timer)
       observer.disconnect()
       remote.close()
       window.removeEventListener('keydown', onKey)
     }
-  }, [location.pathname, navigate])
+  }, [location.key, navigate])
 }
 
 function App() {
@@ -862,6 +867,7 @@ function isWatched(item: Media) {
   return Boolean(item.completed) || Boolean(item.duration && item.position !== undefined && item.position / item.duration >= 0.95)
 }
 function WatchStatus({item, episode = false}: {item: Media; episode?: boolean}) {
+  if (item.disk_offline) return <span className="disk-offline">Disque déconnecté</span>
   if (isWatched(item))
     return (
       <span className={episode ? 'episode-watched' : 'watched-badge'} title="Déjà vu">
@@ -957,9 +963,9 @@ function HomeScreen({profile}: {profile: Profile | null}) {
       active = false
     }
   }, [profile?.id])
-  const hero = continueItems[0] || items[0],
+  const hero = continueItems[0] || items.find(item => !item.disk_offline),
     resumeItems = continueItems.slice(1)
-  const localFallback = useMemo(() => collapseSeriesMedia(items).map(mediaRecommendation), [items])
+  const localFallback = useMemo(() => collapseSeriesMedia(items.filter(item => !item.disk_offline)).map(mediaRecommendation), [items])
   const recommendationPool = recommendations.length ? recommendations : localFallback
   const movies = recommendationPool.filter((item) => item.kind === 'movie').slice(0, 12)
   const series = recommendationPool.filter((item) => item.kind === 'series').slice(0, 12)
@@ -1103,6 +1109,10 @@ function RecommendationsPage({profile}: {profile: Profile | null}) {
     observer.observe(node)
     return () => observer.disconnect()
   }, [hasMore, loadingMore, page, profile?.id])
+  useEffect(() => {
+    const saved = history.state?.moodflixCard
+    if (!loading && !loadingMore && hasMore && saved?.shelf === 'recommendations' && saved.index >= items.length) void loadMore()
+  }, [loading,loadingMore,hasMore,items.length])
   if (!profile)
     return (
       <section className="recommendations-empty">
@@ -1149,12 +1159,12 @@ function RecommendationsPage({profile}: {profile: Profile | null}) {
         </div>
       )}
       {error && <Notice text={error} />}
-      <div className="recommendation-grid">
+      <div className="recommendation-grid" data-shelf="recommendations" data-paging={hasMore}>
         {loading ? (
           <LoaderCircle className="spin recommendations-loader" />
         ) : (
           items.map((item, index) => (
-            <button data-focus data-recommendation-index={index} autoFocus={index === 0} className="recommendation-card" key={item.id} onFocus={() => {if (index >= items.length - 8) void loadMore()}} onClick={() => setSelected(item)}>
+            <button data-focus data-card={item.id} data-recommendation-index={index} autoFocus={index === 0} className="recommendation-card" key={item.id} onFocus={() => {if (index >= items.length - 8) void loadMore()}} onClick={() => setSelected(item)}>
               <div className="recommendation-poster" style={mediaArt(item.poster || item.backdrop)}>
                 <span className={item.available ? 'available' : 'to-find'}>{item.available ? 'DISPONIBLE' : 'À TROUVER'}</span>
               </div>
@@ -1183,7 +1193,7 @@ function RecommendationsPage({profile}: {profile: Profile | null}) {
 function RecommendationDetails({item}: {item: Recommendation; profileId?: number; onClose: () => void}) {
   const nav = useNavigate()
   useEffect(() => {
-    nav(recommendationDetailPath(item))
+    nav(recommendationDetailPath(item),{state:{fromList:true}})
   }, [item, nav])
   return null
 }
@@ -1294,11 +1304,12 @@ function LocalMediaCard({item, id, className = 'media-card', style, children, on
       onLongPress(item)
     }, LOCAL_MEDIA_LONG_PRESS_MS)
   }
-  const activate = () => (onActivate ? onActivate() : nav(localDetailPath(item)))
+  const activate = () => (onActivate ? onActivate() : nav(localDetailPath(item),{state:{fromList:true}}))
   useEffect(() => clear, [])
   return (
     <button
       id={id}
+      data-card={item.id}
       data-focus
       className={className}
       style={style}
@@ -1404,10 +1415,10 @@ function MediaContextMenu({item, seriesTitle, season, initialAction, onClose, on
               </p>
             </div>
             <div className="media-context-actions">
-              <button data-focus disabled={busy} onClick={() => initialAction ? onClose() : setConfirmation(null)}>
+              <button data-focus autoFocus disabled={busy} onClick={() => initialAction ? onClose() : setConfirmation(null)}>
                 <ArrowLeft /> Annuler
               </button>
-              <button data-focus autoFocus disabled={busy} className={confirmation === 'delete' ? 'danger' : ''} onClick={confirmation === 'delete' ? remove : hide}>
+              <button data-focus disabled={busy} className={confirmation === 'delete' ? 'danger' : ''} onClick={confirmation === 'delete' ? remove : hide}>
                 {busy ? <LoaderCircle className="spin" /> : confirmation === 'delete' ? <Trash2 /> : <EyeOff />} Confirmer
               </button>
             </div>
@@ -1447,7 +1458,7 @@ function MediaRow({title, icon, items, allowContext = true}: {title: string; ico
         {icon}
         {title}
       </h2>
-      <div className="cards">
+      <div className="cards" data-shelf={title}>
         {items.map((item) => (
           <LocalMediaCard key={item.id} item={item} onLongPress={allowContext ? setContext : undefined} style={mediaArt(item.poster)}>
             <WatchStatus item={item} />
@@ -1500,7 +1511,7 @@ function RecommendationRow({title, icon, items, onSelect, moreTo}: {title: strin
         {icon}
         {title}
       </h2>
-      <div className="cards">
+      <div className="cards" data-shelf={title}>
         {items.map((item) =>
           item.available && item.localMediaId ? (
             <LocalMediaCard item={asMedia(item)} key={item.id} onActivate={() => onSelect(item)} onLongPress={() => setContext(item)} style={mediaArt(item.poster)}>
@@ -1516,7 +1527,7 @@ function RecommendationRow({title, icon, items, onSelect, moreTo}: {title: strin
               </div>
             </LocalMediaCard>
           ) : (
-            <button data-focus key={item.id} className="media-card" onClick={() => onSelect(item)} style={mediaArt(item.poster)}>
+            <button data-focus data-card={item.id} key={item.id} className="media-card" onClick={() => onSelect(item)} style={mediaArt(item.poster)}>
               <div className="card-art">
                 <span>{item.kind === 'series' ? 'SÉRIE' : 'FILM'}</span>
                 <h3>{item.title}</h3>
@@ -1725,7 +1736,7 @@ function Library({kind, profile}: {kind: 'movie'; profile: Profile | null}) {
         <div>
           <span className="eyebrow">{items.length ? 'VOTRE BIBLIOTHÈQUE' : 'TENDANCES TMDB'}</span>
           <h1>Films</h1>
-          <p>{items.length ? `${items.length} films disponibles sur cet appareil` : 'Aucun fichier local : découvrez les titres populaires du moment'}</p>
+          <p>{items.length ? `${items.length} films dans la bibliothèque` : 'Aucun fichier local : découvrez les titres populaires du moment'}</p>
         </div>
         <button data-focus onClick={() => setScanner(true)}>
           <HardDrive /> Actualiser les disques
@@ -1739,12 +1750,13 @@ function Library({kind, profile}: {kind: 'movie'; profile: Profile | null}) {
 
 function LocalSeriesCard({series, autoFocus}: {series: SeriesGroup; autoFocus: boolean}) {
   const nav = useNavigate()
-  const activate = () => nav(`/details/series?title=${encodeURIComponent(series.title)}`)
+  const activate = () => nav(`/details/series?title=${encodeURIComponent(series.title)}`,{state:{fromList:true}})
   return (
     <button
       data-focus
       autoFocus={autoFocus}
       className="series-card"
+      data-card={series.id}
       onClick={activate}
     >
       <span className="series-poster" style={mediaArt(series.poster || series.backdrop)}>
@@ -1754,6 +1766,7 @@ function LocalSeriesCard({series, autoFocus}: {series: SeriesGroup; autoFocus: b
       </span>
       <span className="series-card-copy">
         <strong>{series.title}</strong>
+        {series.episodes.length > 0 && series.episodes.every(item => item.disk_offline) && <span className="disk-offline">Disque déconnecté</span>}
         <small>
           {series.episodes.length} épisode
           {series.episodes.length > 1 ? 's' : ''} · {series.year || '—'}
@@ -1799,7 +1812,7 @@ function SeriesLibrary({profile}: {profile: Profile | null}) {
       {loading ? (
         <LoaderCircle className="spin" />
       ) : groups.length ? (
-        <div className="series-grid">
+        <div className="series-grid" data-shelf="series">
           {groups.map((series, index) => (
             <LocalSeriesCard series={series} autoFocus={index === 0} key={series.id} />
           ))}
@@ -1858,9 +1871,9 @@ function SeriesDetails({series, onClose}: {series: SeriesGroup; onClose: () => v
               </select>
             </label>
           </div>
-          <div className="episode-list">
+          <div className="episode-list" data-shelf={"saison-"+season}>
             {episodes.map((episode, index) => (
-              <button data-focus key={episode.id} className="episode-row" onClick={() => nav(`/watch/${episode.id}`)}>
+              <button data-focus key={episode.id} className="episode-row" onClick={() => nav(`/watch/${episode.id}`,{state:{fromDetail:true}})}>
                 <span className="episode-number">{String(episode.episode || index + 1).padStart(2, '0')}</span>
                 <span className="episode-copy">
                   <b>{episode.title}</b>
@@ -1961,7 +1974,7 @@ function CatalogDetailPage({profile}: {profile: Profile | null}) {
 
 function MediaDetailPage({profile}: {profile: Profile | null}) {
   const nav = useNavigate(),
-    {pathname} = useLocation(),
+    {pathname,state} = useLocation(),
     id = pathname.split('/').pop()!
   const [item, setItem] = useState<Media | null>(null),
     [related, setRelated] = useState<Recommendation[]>([]),
@@ -2026,8 +2039,9 @@ function MediaDetailPage({profile}: {profile: Profile | null}) {
             ))}
           </div>
           <p>{item.overview || 'Aucun résumé disponible pour le moment.'}</p>
+          {item.disk_offline ? <p>Disque déconnecté · Rebranchez le disque pour lancer la lecture.</p> : null}
           <div className="local-detail-actions">
-            <button data-focus className="primary" onClick={() => nav(`/watch/${item.id}`)}>
+            <button data-focus className="primary" onClick={() => nav(`/watch/${item.id}`,{state:{fromDetail:true}})}>
               <Play /> Regarder
             </button>
             <button data-focus disabled={enriching} onClick={refreshMetadata}>
@@ -2046,7 +2060,7 @@ function MediaDetailPage({profile}: {profile: Profile | null}) {
       </header>
       <div className="local-detail-body">{related.length > 0 && <RecommendationRow title="Vous aimerez aussi" icon={<Sparkles />} items={related} onSelect={setSelected} />}</div>
       {selected && <RecommendationDetails item={selected} profileId={profile?.id} onClose={() => setSelected(null)} />}
-      {action && <MediaContextMenu item={item} initialAction={action} onClose={() => setAction(null)} onSuccess={() => nav('/movies', {replace: true})} />}
+      {action && <MediaContextMenu item={item} initialAction={action} onClose={() => setAction(null)} onSuccess={() => state?.fromList ? nav(-1) : nav('/movies', {replace:true})} />}
     </section>
   )
 }
@@ -2079,7 +2093,8 @@ function SeriesDetailPage({profile}: {profile: Profile | null}) {
         )
         if (!found) throw new Error('Cette série est introuvable dans la médiathèque.')
         setSeries(found)
-        setSeason(found.seasons[0] || 1)
+        const savedSeason = Number(history.state?.moodflixCard?.shelf?.replace('saison-',''))
+        setSeason(found.seasons.includes(savedSeason) ? savedSeason : found.seasons[0] || 1)
         const recommendation: Recommendation = {
           id: `local-series:${found.id}`,
           title: found.title,
@@ -2147,7 +2162,7 @@ function SeriesDetailPage({profile}: {profile: Profile | null}) {
           </div>
           <p>{series.overview || 'Aucun résumé disponible pour le moment.'}</p>
           <div className="local-detail-actions">
-            <button id="play-season" data-focus className="primary" onClick={() => episodes[0] && nav(`/watch/${episodes[0].id}`)}>
+            <button id="play-season" data-focus className="primary" onClick={() => episodes[0] && nav(`/watch/${episodes[0].id}`,{state:{fromDetail:true}})}>
               <Play /> Lire la saison
             </button>
             <button data-focus disabled={enriching} onClick={refreshMetadata}>
@@ -2167,9 +2182,9 @@ function SeriesDetailPage({profile}: {profile: Profile | null}) {
             </div>
             <div className="season-management"><label>Saison<select data-focus value={season} onChange={(event) => setSeason(Number(event.target.value))}>{series.seasons.map((value) => <option value={value} key={value}>Saison {value}</option>)}</select></label><div><button data-focus onClick={() => episodes[0] && setManagedAction({item: episodes[0], action: 'hide', season})}><EyeOff/> Masquer la saison</button><button data-focus className="danger" onClick={() => episodes[0] && setManagedAction({item: episodes[0], action: 'delete', season})}><Trash2/> Supprimer la saison</button></div></div>
           </div>
-          <div className="episode-list">
+          <div className="episode-list" data-shelf={"saison-"+season}>
             {episodes.map((episode, index) => (
-              <div className="episode-management-row" key={episode.id}><LocalMediaCard item={episode} id={index === 0 ? 'episode-first' : undefined} className="episode-row" onActivate={() => nav(`/watch/${episode.id}`)}>
+              <div className="episode-management-row" key={episode.id}><LocalMediaCard item={episode} id={index === 0 ? 'episode-first' : undefined} className="episode-row" onActivate={() => nav(`/watch/${episode.id}`,{state:{fromDetail:true}})}>
                 <span className="episode-number">{String(episode.episode || index + 1).padStart(2, '0')}</span>
                 <span className="episode-copy">
                   <b>{episode.title}</b>
@@ -2186,24 +2201,32 @@ function SeriesDetailPage({profile}: {profile: Profile | null}) {
         {related.length > 0 && <RecommendationRow title="Vous aimerez aussi" icon={<Sparkles />} items={related} onSelect={setSelected} />}
       </div>
       {selected && <RecommendationDetails item={selected} profileId={profile?.id} onClose={() => setSelected(null)} />}
-      {managedAction && <MediaContextMenu item={managedAction.item} seriesTitle={managedAction.season !== undefined ? series.title : undefined} season={managedAction.season} initialAction={managedAction.action} onClose={() => setManagedAction(null)} onSuccess={() => nav('/series', {replace: true})} />}
+      {managedAction && <MediaContextMenu item={managedAction.item} seriesTitle={managedAction.season !== undefined ? series.title : undefined} season={managedAction.season} initialAction={managedAction.action} onClose={() => setManagedAction(null)} onSuccess={() => location.state?.fromList ? nav(-1) : nav('/series', {replace:true})} />}
     </section>
   )
 }
 
 function RecommendModal() {
+  const nav = useNavigate()
   const [profiles, setProfiles] = useState<Profile[]>([]),
     [selected, setSelected] = useState<number[]>([]),
     [duration, setDuration] = useState(120),
     [kind, setKind] = useState('all'),
-    [results, setResults] = useState<Media[]>([])
+    [results, setResults] = useState<Media[] | null>(null),
+    [busy,setBusy] = useState(false), [error,setError] = useState('')
   useEffect(() => {
     api.profiles().then((p) => {
       setProfiles(p)
       setSelected(p.slice(0, 2).map((x) => x.id))
     })
   }, [])
-  const run = () => api.recommend({participants: selected, maxDuration: duration, kind}).then((r) => setResults(r.items))
+  useEffect(() => {setResults(null); setError('')}, [selected, duration, kind])
+  const run = async () => {
+    setBusy(true); setError('')
+    try { setResults((await api.recommend({participants:selected,maxDuration:duration,kind})).items) }
+    catch { setError('La sélection a échoué. Réessayez dans un instant.') }
+    finally { setBusy(false) }
+  }
   return (
     <div
       id="recommend-modal"
@@ -2224,7 +2247,7 @@ function RecommendModal() {
         <label>Participants</label>
         <div className="choice-row">
           {profiles.map((p) => (
-            <button data-focus className={selected.includes(p.id) ? 'selected' : ''} onClick={() => setSelected((v) => (v.includes(p.id) ? v.filter((x) => x !== p.id) : [...v, p.id]))} key={p.id}>
+            <button disabled={busy} data-focus className={selected.includes(p.id) ? 'selected' : ''} onClick={() => setSelected((v) => (v.includes(p.id) ? v.filter((x) => x !== p.id) : [...v, p.id]))} key={p.id}>
               {avatarIcon(p.avatar)} {p.name}
               {selected.includes(p.id) && <Check />}
             </button>
@@ -2233,7 +2256,7 @@ function RecommendModal() {
         <div className="form-grid">
           <label>
             Durée maximale
-            <select data-focus value={duration} onChange={(e) => setDuration(+e.target.value)}>
+            <select disabled={busy} data-focus value={duration} onChange={(e) => setDuration(+e.target.value)}>
               <option value="45">45 min</option>
               <option value="90">1 h 30</option>
               <option value="120">2 h</option>
@@ -2242,32 +2265,38 @@ function RecommendModal() {
           </label>
           <label>
             Type
-            <select data-focus value={kind} onChange={(e) => setKind(e.target.value)}>
+            <select disabled={busy} data-focus value={kind} onChange={(e) => setKind(e.target.value)}>
               <option value="all">Tout</option>
               <option value="movie">Film</option>
               <option value="series">Série</option>
             </select>
           </label>
         </div>
-        <button data-focus className="primary wide" onClick={run}>
+        <button data-focus disabled={busy || !selected.length} className="primary wide" onClick={run}>
           <Sparkles /> Trouver notre programme
         </button>
-        {results.length > 0 && (
-          <div className="suggestion">
-            <b>Notre choix : {results[0].title}</b>
-            <span>
-              {results[0].year} · {results[0].genres.join(' / ')}
-            </span>
-          </div>
-        )}
+        {error && <p role="alert">{error}</p>}
+        {results && !results.length && <p role="status">Aucun programme disponible pour ces critères.</p>}
+        <div className="group-suggestions">{results?.map(item => <button key={item.id} data-focus onClick={() => nav(localDetailPath(item))}>
+          <b>{item.series_title || item.title}</b><span>{item.reason} · {Math.round(item.duration/60)} min</span>
+        </button>)}</div>
       </div>
     </div>
   )
 }
 
+const languageNames = new Intl.DisplayNames(['fr'], {type:'language'})
+function trackName(track: TrackChoice, index: number) {
+  let name = ''
+  if (track.language !== 'und') {
+    try { name = languageNames.of(track.language) || track.language } catch { name = track.language }
+  }
+  return [name, track.title].filter(Boolean).join(' · ') || 'Piste ' + (index + 1)
+}
+
 function Player({profile}: {profile: Profile | null}) {
   const nav = useNavigate(),
-    {pathname} = useLocation(),
+    {pathname,state} = useLocation(),
     id = pathname.split('/').pop()!
   const [item, setItem] = useState<Media | null>(null),
     [playing, setPlaying] = useState(false),
@@ -2284,6 +2313,21 @@ function Player({profile}: {profile: Profile | null}) {
       previous: EpisodeLink | null
       next: EpisodeLink | null
     }>({previous: null, next: null})
+  const [tracks,setTracks] = useState<MediaTracks>({audio:[],subtitles:[]})
+  const [audio,setAudio] = useState('0'), [subtitle,setSubtitle] = useState('')
+  const [trackMenu,setTrackMenu] = useState(false), [trackNotice,setTrackNotice] = useState('')
+  const [ready,setReady] = useState(false)
+  const [attempt,retry] = useState(0), [loadError,setLoadError] = useState('')
+  const [resumeFailed,setResumeFailed] = useState(false)
+  const retryPosition = useRef<number | null>(null)
+  const preferenceKey = 'moodflix-languages-' + (profile?.id ?? 'guest')
+  const remember = (kind:'audio'|'subtitles', choice?:TrackChoice) => {
+    try {
+      const prefs = JSON.parse(localStorage.getItem(preferenceKey) || '{}')
+      prefs[kind] = choice || null
+      localStorage.setItem(preferenceKey,JSON.stringify(prefs))
+    } catch { /* Storage can be disabled in private browsing. */ }
+  }
   const video = useRef<HTMLVideoElement>(null),
     positionRef = useRef(0),
     finished = useRef(false),
@@ -2296,6 +2340,7 @@ function Player({profile}: {profile: Profile | null}) {
     lastSaved.current = 0
     positionRef.current = 0
     finished.current = false
+    setReady(false); setLoadError(''); setResumeFailed(false); setTrackMenu(false); setTrackNotice('')
     setPlaybackStart(0)
     setItem(null)
     setPlaybackError(false)
@@ -2305,20 +2350,38 @@ function Player({profile}: {profile: Profile | null}) {
     setShowRating(false)
     setNeighbors({previous: null, next: null})
     void (async () => {
-      const [next, progress] = await Promise.all([api.mediaById(id), profile ? api.progress(profile.id, +id) : Promise.resolve({position: 0, completed: false})])
+      const next = await api.mediaById(id)
       if (!active) return
-      const resume = progress.completed ? 0 : Math.min(progress.position, Math.max(0, next.duration - 1))
+      setItem(next)
+      const [progress, choices] = await Promise.all([
+        profile ? api.progress(profile.id,+id).catch(() => null) : Promise.resolve({position:0,completed:false}),
+        next.path ? api.tracks(id) : Promise.resolve({audio:[],subtitles:[]}),
+      ])
+      if (!active) return
+      setTracks(choices)
+      let prefs: Record<string,TrackChoice | null> = {}
+      try { prefs = JSON.parse(localStorage.getItem(preferenceKey) || '{}') || {} } catch {}
+      const preferred = (kind:'audio'|'subtitles') => {
+        const pref = prefs[kind]
+        if (!pref) return undefined
+        return choices[kind].find(t => t.language === pref.language && t.title === pref.title && t.id === pref.id)
+          || choices[kind].find(t => t.language === pref.language && t.title === pref.title)
+          || choices[kind].find(t => t.language !== 'und' && t.language === pref.language)
+      }
+      setAudio(preferred('audio')?.id || '0')
+      setSubtitle(preferred('subtitles')?.id || '')
+      setResumeFailed(!progress && retryPosition.current === null)
+      const resume = retryPosition.current ?? (progress && !progress.completed ? Math.min(progress.position,Math.max(0,next.duration-1)) : 0)
+      retryPosition.current = null
       positionRef.current = resume
       setPlaybackStart(resume)
       setTime(resume)
       setDuration(next.duration > 0 ? next.duration : 1)
-      setItem(next)
-      if (next.kind === 'series') api.episodeNeighbors(id).then((value) => active && setNeighbors(value))
-    })().catch(() => {})
-    return () => {
-      active = false
-    }
-  }, [id, profile])
+      setReady(true)
+      if (next.kind === 'series') api.episodeNeighbors(id).then(value => active && setNeighbors(value)).catch(() => {})
+    })().catch(error => { if (active) setLoadError(error.message || 'Impossible de charger la fiche.') })
+    return () => {active = false}
+  }, [id, profile, attempt, preferenceKey])
   useEffect(() => {
     document.documentElement.classList.add('moodflix-player-active')
     document.documentElement.style.setProperty('cursor', 'none', 'important')
@@ -2334,7 +2397,7 @@ function Player({profile}: {profile: Profile | null}) {
     const reveal = () => {
       setShowUi(true)
       clearTimeout(timer)
-      if (playing) timer = setTimeout(() => setShowUi(false), 5000)
+      if (playing && !trackMenu && !playbackError) timer = setTimeout(() => setShowUi(false), 5000)
     }
     reveal()
     window.addEventListener('keydown', reveal, true)
@@ -2346,7 +2409,7 @@ function Player({profile}: {profile: Profile | null}) {
       window.removeEventListener('pointermove', reveal)
       window.removeEventListener('pointerdown', reveal)
     }
-  }, [playing, id])
+  }, [playing, id, trackMenu, playbackError])
   const toggle = () => {
     const v = video.current
     if (!v) return
@@ -2362,9 +2425,9 @@ function Player({profile}: {profile: Profile | null}) {
     setMuted(v.muted)
   }
   const goEpisode = (episode: EpisodeLink | null) => {
-    if (episode) nav(`/watch/${episode.id}`, {replace: true})
+    if (episode) nav(`/watch/${episode.id}`, {replace: true,state})
   }
-  const exitPlayer = () => nav(item?.kind === 'series' ? `/details/series?title=${encodeURIComponent(item.series_title || item.title)}` : item ? `/details/media/${item.id}` : '/home', {replace: true})
+  const exitPlayer = () => state?.fromDetail ? nav(-1) : nav(item?.kind === 'series' ? `/details/series?title=${encodeURIComponent(item.series_title || item.title)}` : item ? `/details/media/${item.id}` : '/home', {replace: true})
   useEffect(() => {
     const handler = () => toggle()
     window.addEventListener('moodflix:playpause', handler)
@@ -2450,13 +2513,29 @@ function Player({profile}: {profile: Profile | null}) {
   const progress = Math.min(100, Math.max(0, (time / Math.max(1, duration)) * 100))
   return createPortal(
     <main className="player" style={mediaArt(item?.backdrop || item?.poster || 'gradient:interstellar')}>
-      {item?.path && <video key={`${id}:${playbackStart}`} ref={video} onError={() => {setPlaying(false); setPlaybackError(true)}} src={`/api/media/${id}/stream?start=${playbackStart}`} playsInline onLoadedMetadata={(e) => loaded(e.currentTarget)} onVolumeChange={(e) => setMuted(e.currentTarget.muted || e.currentTarget.volume === 0)} onPlay={() => setPlaying(true)} onPause={() => setPlaying(false)} onTimeUpdate={(e) => updateTime(e.currentTarget)} onEnded={ended} />}
+      {ready && !resumeFailed && item?.path && <video key={`${id}:${playbackStart}:${audio}:${attempt}`} ref={video} onError={() => {setPlaying(false); setPlaybackError(true)}} src={`/api/media/${id}/stream?start=${playbackStart}&audio=${audio}`} playsInline onLoadedMetadata={(e) => loaded(e.currentTarget)} onVolumeChange={(e) => setMuted(e.currentTarget.muted || e.currentTarget.volume === 0)} onPlay={() => setPlaying(true)} onPause={() => setPlaying(false)} onTimeUpdate={(e) => updateTime(e.currentTarget)} onEnded={ended}>
+        {subtitle && <track key={subtitle} kind="subtitles" default src={'/api/media/'+id+'/subtitles?track='+encodeURIComponent(subtitle)}
+          onError={() => setTrackNotice('Sous-titres indisponibles. Essayez une autre piste.')}
+          onLoad={event => {
+            const track = event.currentTarget.track
+            track.mode = 'showing'
+            for (const cue of Array.from(track.cues || [])) {
+              if (cue.endTime <= playbackStart) track.removeCue(cue)
+              else {cue.startTime = Math.max(0,cue.startTime-playbackStart); cue.endTime -= playbackStart}
+            }
+          }}/>}
+      </video>}
       <div className={`player-shade ${showUi ? 'show' : ''}`}>
         <header>
           <h1>{item?.title || 'Chargement…'}</h1>
         </header>
-        {playbackError ? (
-          <section className="player-center" role="alert"><p>Impossible de lire la vidéo. Vérifiez le fichier et la disponibilité de FFmpeg sur le serveur.</p></section>
+        {playbackError || loadError || resumeFailed ? (
+          <section className="player-recovery" data-tv-modal role="dialog" aria-label="Lecture interrompue">
+            <p role="alert">{loadError || (resumeFailed ? 'La position de reprise est indisponible.' : 'Lecture interrompue. Vérifiez le disque et réessayez.')}</p>
+            <button data-focus onClick={() => {retryPosition.current = positionRef.current || null; retry(n => n+1)}}>Réessayer</button>
+            {resumeFailed && <button data-focus onClick={() => setResumeFailed(false)}>Lire depuis le début</button>}
+            <button data-focus data-modal-close onClick={exitPlayer}>Retour à la fiche</button>
+          </section>
         ) : item && !item.path && (
           <section className="player-center"><p>Mode aperçu — ajoutez le fichier à votre bibliothèque pour démarrer la lecture.</p></section>
         )}
@@ -2492,6 +2571,7 @@ function Player({profile}: {profile: Profile | null}) {
             <button data-focus data-focus-up="#player-timeline" onClick={toggleMute} aria-label={muted ? 'Activer le son' : 'Couper le son'}>
               {muted ? <VolumeX /> : <Volume2 />}
             </button>
+            {ready && (tracks.audio.length > 0 || tracks.subtitles.length > 0) && <button className="track-trigger" data-focus data-focus-up="#player-timeline" aria-label="Audio et sous-titres" onClick={() => setTrackMenu(true)}><Headphones /></button>}
             {neighbors.previous && (
               <button data-focus data-focus-up="#player-timeline" onClick={() => goEpisode(neighbors.previous)} aria-label="Épisode précédent"><SkipBack /></button>
             )}
@@ -2502,6 +2582,23 @@ function Player({profile}: {profile: Profile | null}) {
           </div>
         </footer>
       </div>
+      {trackNotice && <p className="track-notice" role="status">{trackNotice}</p>}
+      {trackMenu && <div className="track-overlay" data-tv-modal role="dialog" aria-label="Audio et sous-titres">
+        <section className="track-menu">
+          <h2>Audio et sous-titres</h2>
+          <button data-focus data-modal-close onClick={() => setTrackMenu(false)}><ArrowLeft/> Retour</button>
+          <h3>Langue audio</h3>
+          {tracks.audio.map((track,index) => <button data-focus aria-pressed={audio===track.id} key={track.id} onClick={() => {
+            if (audio !== track.id) {setPlaybackStart(positionRef.current); setAudio(track.id)}
+            remember('audio',track)
+          }}>{trackName(track,index)}{audio===track.id && <Check/>}</button>)}
+          <h3>Sous-titres</h3>
+          <button data-focus aria-pressed={!subtitle} onClick={() => {setSubtitle(''); setTrackNotice(''); remember('subtitles')}}>Désactivés{!subtitle && <Check/>}</button>
+          {tracks.subtitles.map((track,index) => <button data-focus key={track.id} aria-pressed={subtitle===track.id} onClick={() => {
+            setSubtitle(track.id); setTrackNotice(''); remember('subtitles',track)
+          }}>{trackName(track,index)}{subtitle===track.id && <Check/>}</button>)}
+        </section>
+      </div>}
       {nextIn !== null && neighbors.next && (
         <button data-focus className="next-episode" onClick={() => goEpisode(neighbors.next)}>
           Épisode suivant <b>{nextIn}</b>
@@ -2635,6 +2732,31 @@ function SearchQrOverlay({onClose}: {onClose: () => void}) {
 }
 
 function TorrentRemoteSearch() {
+  const fileInput = useRef<HTMLInputElement>(null)
+  const [uploading,setUploading] = useState(false)
+  const [uploadMessage,setUploadMessage] = useState(''), [uploadError,setUploadError] = useState('')
+  const upload = async (input:HTMLInputElement) => {
+    const file = input.files?.[0]
+    input.value = ''
+    if (!file || uploading) return
+    setUploadMessage('')
+    setUploadError('')
+    if (!file.name.toLowerCase().endsWith('.torrent') || !file.size) {
+      setUploadError('Choisissez un fichier .torrent non vide.')
+      return
+    }
+    if (file.size > MAX_TORRENT_BYTES) {
+      setUploadError('Le fichier .torrent dépasse 16 Mio.')
+      return
+    }
+    setUploading(true)
+    try {
+      await api.uploadTorrent(file)
+      setUploadMessage(file.name + ' a été accepté par qBittorrent.')
+    } catch (err) {
+      setUploadError(err instanceof TypeError ? 'Envoi impossible. Vérifiez la connexion à MoodFlix.' : err instanceof Error ? err.message : 'Échec de l’envoi.')
+    } finally {setUploading(false)}
+  }
   const [query, setQuery] = useState(''),
     [kind, setKind] = useState<TorrentKind>('all'),
     [status, setStatus] = useState<'idle' | 'sending' | 'sent' | 'error'>('idle'),
@@ -2659,11 +2781,19 @@ function TorrentRemoteSearch() {
         <span className="eyebrow">TÉLÉCOMMANDE MOODFLIX</span>
         <h1>Rechercher sur la TV</h1>
         <p>La recherche apparaîtra instantanément sur l’écran MoodFlix connecté au même réseau.</p>
+        <div className="torrent-file-upload">
+          <input ref={fileInput} hidden type="file" accept=".torrent,application/x-bittorrent" onChange={e => void upload(e.currentTarget)} />
+          <button type="button" disabled={uploading} onClick={() => fileInput.current?.click()}>
+            {uploading ? <LoaderCircle className="spin"/> : <Upload/>}
+            {uploading ? 'Envoi du fichier…' : 'Importer un fichier .torrent'}
+          </button>
+          {uploadMessage && <p className="remote-success" role="status"><Check/>{uploadMessage}</p>}
+          {uploadError && <p role="alert">{uploadError}</p>}
+        </div>
         <form onSubmit={send}>
           <label>
             Titre
             <input
-              autoFocus
               value={query}
               onChange={(e) => {
                 setQuery(e.target.value)
@@ -3163,7 +3293,15 @@ function UpdatePanel() {
         return
       }
       setPhase('restarting')
-      setTimeout(() => location.reload(), 5000)
+      for (let poll = 0; poll < 60; poll++) {
+        await new Promise(resolve => setTimeout(resolve,2000))
+        const state = await api.updateState().catch(() => null)
+        if (!state || state.pending || state.updating) continue
+        if (state.rollback) throw new Error('Le démarrage a échoué. MoodFlix a restauré la version précédente.')
+        location.reload()
+        return
+      }
+      throw new Error('Le redémarrage prend plus de temps que prévu. Vérifiez la connexion au Raspberry Pi.')
     } catch (e: any) {
       setError(e.message)
       setPhase('error')
@@ -3415,6 +3553,7 @@ function SettingsScreen() {
       ) : (
         <>
           <ProfileManager />
+          <StoragePanel />
           <UpdatePanel />
           {!onboarding && <SystemPanel />}
           <div className="settings-layout">

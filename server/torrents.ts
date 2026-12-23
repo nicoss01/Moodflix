@@ -128,16 +128,31 @@ async function fillTorrentForm(form:FormData,url:string){
   form.set('torrents',new Blob([bytes],{type:'application/x-bittorrent'}),'moodflix.torrent')
 }
 
+async function submitTorrentForm(form:FormData) {
+  form.set('category', 'moodflix')
+  form.set('savepath', getSetting('DOWNLOAD_DIR', '/srv/media/downloads'))
+  const response=await qbit('/api/v2/torrents/add', { method: 'POST', body: form })
+  assertQbitAddResponse(await response.text())
+  invalidateTorrentCache()
+}
+
+export async function uploadTorrentFile(bytes:Buffer) {
+  if (bytes[0] !== 0x64 || bytes.at(-1) !== 0x65 || !bytes.includes('4:infod')) {
+    throw new Error('Ce fichier ne contient pas de métadonnées .torrent valides.')
+  }
+  const form = new FormData()
+  form.set('torrents',new Blob([new Uint8Array(bytes)],{type:'application/x-bittorrent'}),'import.torrent')
+  await submitTorrentForm(form)
+  return {ok:true}
+}
+
 export async function addTorrent(url: string) {
   const before=await listTorrents(true) as QbitTorrent[]
   const previousHashes=new Set(before.map(item=>String(item.hash).toLowerCase()))
   const expectedHash=magnetInfoHash(url)
   const form = new FormData()
   await fillTorrentForm(form,url)
-  form.set('category', 'moodflix')
-  form.set('savepath', getSetting('DOWNLOAD_DIR', '/srv/media/downloads'))
-  const response=await qbit('/api/v2/torrents/add', { method: 'POST', body: form })
-  assertQbitAddResponse(await response.text())
+  await submitTorrentForm(form)
 
   // L'ajout d'une URL .torrent peut demander quelques secondes à qBittorrent.
   // Ne confirmer à l'interface qu'après l'avoir réellement retrouvé dans la liste.

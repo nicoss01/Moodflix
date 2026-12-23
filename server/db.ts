@@ -37,6 +37,10 @@ db.exec(`
     added_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
     available INTEGER NOT NULL DEFAULT 1
   );
+  CREATE TABLE IF NOT EXISTS file_probes (
+    path TEXT PRIMARY KEY, size INTEGER NOT NULL, mtime REAL NOT NULL, payload TEXT NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS usb_mounts (mountpoint TEXT PRIMARY KEY);
   CREATE TABLE IF NOT EXISTS ratings (
     profile_id INTEGER NOT NULL,
     media_id INTEGER NOT NULL,
@@ -77,6 +81,7 @@ db.exec(`
 for(const migration of [
   'ALTER TABLE media ADD COLUMN file_size INTEGER NOT NULL DEFAULT 0',
   'ALTER TABLE media ADD COLUMN file_mtime INTEGER NOT NULL DEFAULT 0',
+  'ALTER TABLE media ADD COLUMN disk_offline INTEGER NOT NULL DEFAULT 0',
   'ALTER TABLE media ADD COLUMN hidden INTEGER NOT NULL DEFAULT 0'
 ]){try{db.exec(migration)}catch(error:any){if(!String(error?.message).includes('duplicate column name'))throw error}}
 

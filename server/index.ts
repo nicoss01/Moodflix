@@ -9,19 +9,23 @@ import { randomUUID } from 'node:crypto'
 import QRCode from 'qrcode'
 import { z } from 'zod'
 import { db, getSetting, setSetting } from './db.js'
-import { detectDrives, forceReindexLibraries, isLibraryScanRunning, scanDrive, scanLibraries, type ScanProgress } from './scanner.js'
-import { addTorrent, deleteTorrent, listTorrents, redownloadTorrent, searchTorznab, testQbit, testTorznab, torrentContentExists } from './torrents.js'
+import { detectDrives, updateUsbPresence, scanMountedDrive, forceReindexLibraries, isLibraryScanRunning, scanDrive, scanLibraries, type ScanProgress } from './scanner.js'
+import { addTorrent, uploadTorrentFile, deleteTorrent, listTorrents, redownloadTorrent, searchTorznab, testQbit, testTorznab, torrentContentExists } from './torrents.js'
 import { startCompletedTorrentMonitor } from './torrent-importer.js'
 import { beginPlaybackStream, isPlaybackActive, touchPlayback } from './playback-state.js'
 import { isUiIdle, touchUiActivity } from './activity-state.js'
 import { remoteEvents, startCecBridge } from './cec.js'
 import { applyUpdate, checkForUpdate, isUpdateRunning } from './updater.js'
 import { artworkDir, testOmdb } from './omdb.js'
-import { getProfilePreferences, getRecommendationsForProfile, getRelated, getTrending, saveProfilePreferences } from './recommendations.js'
+import { scoreGenres, canonicalGenre, getProfilePreferences, getRecommendationsForProfile, getRelated, getTrending, saveProfilePreferences } from './recommendations.js'
 import { hasBeenWatched, WATCHED_RATIO } from './progress.js'
 import { findEpisodeNeighbors, type EpisodeLink } from './episodes.js'
 import { forceEnrichMedia, forceEnrichSeries } from './enrichment.js'
-import { inspectTracks, streamArguments } from './video-stream.js'
+import { inspectFile, mediaTracks, subtitlesVtt } from './media-tracks.js'
+import {readRelease} from '../scripts/release-runtime.mjs'
+import { storageReport } from './storage.js'
+import {MAX_TORRENT_BYTES,TORRENT_MIME} from '../shared/torrent-file.js'
+import { streamArguments } from './video-stream.js'
 
 const app = express()
 const port = Number(process.env.PORT || 4242)
@@ -92,8 +96,8 @@ app.get('/api/media', (req, res) => {
   const profileId = Number(req.query.profileId)
   const withProgress = Number.isInteger(profileId) && profileId > 0
   const select = withProgress
-    ? 'SELECT m.*,p.position,p.completed FROM media m LEFT JOIN progress p ON p.media_id=m.id AND p.profile_id=? WHERE m.available=1 AND m.hidden=0 AND m.age_rating<=COALESCE((SELECT max_age FROM profiles WHERE id=?),18)'
-    : 'SELECT m.*,NULL AS position,0 AS completed FROM media m WHERE m.available=1 AND m.hidden=0'
+    ? 'SELECT m.*,p.position,p.completed FROM media m LEFT JOIN progress p ON p.media_id=m.id AND p.profile_id=? WHERE (m.available=1 OR m.disk_offline=1) AND m.hidden=0 AND m.age_rating<=COALESCE((SELECT max_age FROM profiles WHERE id=?),18)'
+    : 'SELECT m.*,NULL AS position,0 AS completed FROM media m WHERE (m.available=1 OR m.disk_offline=1) AND m.hidden=0'
   const params:any[] = withProgress ? [profileId,profileId] : []
   if (kind === 'movie' || kind === 'series') params.push(kind)
   const rows = db.prepare(`${select}${kind === 'movie' || kind === 'series' ? ' AND m.kind=?' : ''} ORDER BY m.added_at DESC`).all(...params)
@@ -104,8 +108,8 @@ app.get('/api/series', (req, res) => {
   const profile=Number.isInteger(profileId)&&profileId>0?db.prepare('SELECT max_age FROM profiles WHERE id=?').get(profileId) as {max_age:number}|undefined:undefined
   const rows=(profile
     ? db.prepare(`SELECT m.*,p.position,p.completed FROM media m LEFT JOIN progress p ON p.media_id=m.id AND p.profile_id=?
-        WHERE m.available=1 AND m.hidden=0 AND m.kind='series' AND m.age_rating<=? ORDER BY COALESCE(m.series_title,m.title),m.season,m.episode`).all(profileId,profile.max_age)
-    : db.prepare(`SELECT m.*,NULL AS position,0 AS completed FROM media m WHERE m.available=1 AND m.hidden=0 AND m.kind='series'
+        WHERE (m.available=1 OR m.disk_offline=1) AND m.hidden=0 AND m.kind='series' AND m.age_rating<=? ORDER BY COALESCE(m.series_title,m.title),m.season,m.episode`).all(profileId,profile.max_age)
+    : db.prepare(`SELECT m.*,NULL AS position,0 AS completed FROM media m WHERE (m.available=1 OR m.disk_offline=1) AND m.hidden=0 AND m.kind='series'
         ORDER BY COALESCE(m.series_title,m.title),m.season,m.episode`).all()) as any[]
   const groups=new Map<string,any>()
   for(const row of rows){
@@ -166,24 +170,41 @@ app.post('/api/library/drives/scan',async(req,res,next)=>{
   }catch(e){next(e)}
 })
 app.get('/api/library/drives/scan/:id',(req,res)=>{const job=libraryScanJobs.get(req.params.id);if(!job)return res.status(404).json({error:'Analyse introuvable ou terminée depuis trop longtemps.'});res.json(job)})
-function streamMediaFile(req:any,res:any,file:string){
-  const endPlayback=beginPlaybackStream()
+function streamMediaFile(_req:express.Request,res:express.Response,file:string) {
+  const endPlayback = beginPlaybackStream()
   res.once('close',endPlayback)
   res.once('finish',endPlayback)
-  const stat = fs.statSync(file), range = req.headers.range
-  if (!range) { res.set({ 'Content-Length':String(stat.size), 'Content-Type':mediaContentType(file), 'Accept-Ranges':'bytes' }); return fs.createReadStream(file).pipe(res) }
-  const [startText, endText] = range.replace(/bytes=/, '').split('-')
-  const start = Number(startText), end = endText ? Number(endText) : stat.size - 1
-  res.status(206).set({ 'Accept-Ranges': 'bytes', 'Content-Range': `bytes ${start}-${end}/${stat.size}`, 'Content-Length': end-start+1, 'Content-Type': mediaContentType(file) })
-  fs.createReadStream(file, { start, end }).pipe(res)
+  res.type(mediaContentType(file)).sendFile(path.resolve(file), {dotfiles:'allow'}, error => {
+    if (!error || res.destroyed) return
+    if (res.headersSent) res.destroy()
+    else {
+      const status = (error as Error & {status?:number}).status || 500
+      res.status(status).end()
+    }
+  })
 }
+
+app.get('/api/system/storage', async (_req, res) => res.json(await storageReport()))
+app.get('/api/media/:id/tracks', async (req, res) => {
+  const row = db.prepare('SELECT path FROM media WHERE id=?').get(req.params.id) as {path:string} | undefined
+  if (!row?.path || !fs.existsSync(row.path)) return res.status(404).json({error:'Fichier indisponible. Vérifiez que le disque est connecté.'})
+  res.json(await mediaTracks(row.path))
+})
+app.get('/api/media/:id/subtitles', async (req, res) => {
+  const row = db.prepare('SELECT path FROM media WHERE id=?').get(req.params.id) as {path:string} | undefined
+  if (!row?.path) return res.sendStatus(404)
+  res.type('text/vtt').send(await subtitlesVtt(row.path, String(req.query.track)))
+})
 
 app.get('/api/media/:id/stream', async (req, res) => {
   const item = db.prepare('SELECT path FROM media WHERE id=?').get(req.params.id) as { path?: string } | undefined
   if (!item?.path || !fs.existsSync(item.path)) return res.status(404).json({ error: 'Fichier indisponible' })
   const requested = Number(req.query.start)
   const start = Number.isFinite(requested) ? Math.max(0, requested) : 0
-  const args = streamArguments(item.path, start, await inspectTracks(item.path))
+  const tracks = await inspectFile(item.path).then(info => info.tracks).catch(() => [])
+  const audio = z.coerce.number().int().nonnegative().default(0).parse(req.query.audio)
+  if (audio > 0 && audio >= tracks.filter(t => t.codec_type === 'audio').length) return res.status(400).json({error:'Piste audio indisponible.'})
+  const args = streamArguments(item.path, start, tracks, audio)
   if (res.destroyed) return
   if (!args) return streamMediaFile(req, res, item.path)
 
@@ -239,14 +260,20 @@ app.get('/api/progress/:mediaId', (req, res) => {
 })
 app.post('/api/recommendations', (req, res) => {
   const data = z.object({ participants: z.array(z.number().int()).min(1), maxDuration: z.number().int().positive().optional(), kind: z.enum(['movie','series','all']).default('all') }).parse(req.body)
-  const placeholders = data.participants.map(() => '?').join(',')
-  const profiles = db.prepare(`SELECT * FROM profiles WHERE id IN (${placeholders})`).all(...data.participants) as any[]
-  const age = Math.min(...profiles.map(p => p.max_age))
-  const eligible = (db.prepare('SELECT * FROM media WHERE available=1 AND hidden=0 AND age_rating<=?').all(age) as any[])
-    .filter(m => data.kind === 'all' || m.kind === data.kind).filter(m => !data.maxDuration || m.duration <= data.maxDuration * 60)
-    .sort((a,b) => b.year-a.year).map(parseMedia)
-  const media=collapseSeriesMedia(eligible).slice(0,12)
-  res.json({ ageLimit: age, items: media })
+  const tastes = [...new Set(data.participants)].map(getProfilePreferences)
+  const age = Math.min(...tastes.map(taste => taste.profile.max_age))
+  const candidates = (db.prepare('SELECT * FROM media WHERE available=1 AND hidden=0 AND age_rating<=?').all(age) as any[])
+    .filter(m => data.kind === 'all' || m.kind === data.kind)
+    .filter(m => !data.maxDuration || (m.duration > 0 && m.duration <= data.maxDuration * 60))
+    .map(parseMedia).map(item => {
+      const scores = tastes.map(t => scoreGenres(item.genres, t.weights))
+      const matched = tastes.filter((_, index) => scores[index] > 0)
+      const shared = item.genres.find((genre:string) => tastes.every(t => t.weights[canonicalGenre(genre)] > 0))
+      const reason = shared ? `${shared} fait partie des goûts de tout le groupe` :
+        matched.length ? 'Dans les goûts de ' + matched.map(t => t.profile.name).join(' et ') : 'À découvrir ensemble'
+      return {...item, reason, supporters: matched.length, score: Math.min(...scores) + scores.reduce((a,b) => a+b,0)/scores.length}
+    }).sort((a,b) => b.supporters-a.supporters || b.score-a.score || b.year-a.year || a.id-b.id)
+  res.json({ageLimit: age, items: collapseSeriesMedia(candidates).slice(0,3)})
 })
 app.get('/api/recommendations/profile/:id', async (req, res, next) => {
   try { const page=z.coerce.number().int().min(1).max(10).default(1).parse(req.query.page);res.json(await getRecommendationsForProfile(Number(req.params.id),page)) }
@@ -299,6 +326,10 @@ app.get('/api/catalog/related', async (req,res,next)=>{
 app.get('/api/torrents', async (_req, res, next) => { try { const items=await listTorrents() as any[];res.json(items.map(item=>{const contentPath=item.content_path||item.save_path&&path.join(item.save_path,item.name)||'';return{hash:item.hash,name:item.name,progress:item.progress,state:item.state,num_seeds:item.num_seeds,num_leechs:item.num_leechs,eta:item.eta,dlspeed:item.dlspeed,upspeed:item.upspeed,contentPath,localAvailable:torrentContentExists(contentPath)}})) } catch (e) { next(e) } })
 app.get('/api/torrents/search', async (req, res, next) => { try { res.json(await searchTorznab(String(req.query.q || ''), String(req.query.kind || 'all'))) } catch (e) { next(e) } })
 app.post('/api/torrents', async (req, res, next) => { try { const { url } = z.object({ url: z.string().min(5) }).parse(req.body); res.status(201).json(await addTorrent(url)) } catch (e) { next(e) } })
+app.post('/api/torrents/file', express.raw({type:TORRENT_MIME,limit:MAX_TORRENT_BYTES}), async (req,res) => {
+  if (!req.is(TORRENT_MIME) || !Buffer.isBuffer(req.body)) return res.status(415).json({error:'Sélectionnez un fichier .torrent.'})
+  res.status(201).json(await uploadTorrentFile(req.body))
+})
 app.delete('/api/torrents/:hash',async(req,res,next)=>{try{const hash=z.string().regex(/^[a-f0-9]{40,64}$/i).parse(req.params.hash);await deleteTorrent(hash);db.prepare('DELETE FROM torrent_imports WHERE hash=?').run(hash);res.json({ok:true})}catch(e){next(e)}})
 app.post('/api/torrents/:hash/redownload',async(req,res,next)=>{try{const hash=z.string().regex(/^[a-f0-9]{40,64}$/i).parse(req.params.hash);res.json(await redownloadTorrent(hash))}catch(e){next(e)}})
 app.get('/api/torrents/search/qr', async (_req, res) => {
@@ -337,7 +368,10 @@ app.post('/api/settings/qbittorrent/test',async(req,res,next)=>{
   catch(e){next(e)}
 })
 app.get('/api/update/check', async (_req, res, next) => { try { res.json(await checkForUpdate()) } catch (e) { next(e) } })
-app.get('/api/update/state', (_req, res) => res.json({ updating: isUpdateRunning() }))
+app.get('/api/update/state', async (_req, res) => {
+  const {pending,rollback} = await readRelease(process.env.MOODFLIX_INSTALL_ROOT || process.cwd())
+  res.json({updating:isUpdateRunning(), pending, rollback:Boolean(rollback)})
+})
 app.post('/api/update/apply', async (req, res, next) => {
   try {
     z.object({ confirm: z.literal(true) }).parse(req.body)
@@ -369,20 +403,54 @@ app.post('/api/onboarding/complete', (_req, res) => { setSetting('ONBOARDING_COM
 const dist = path.resolve('dist')
 if (fs.existsSync(dist)) { app.use(express.static(dist)); app.get(/.*/, (_req,res) => res.sendFile(path.join(dist,'index.html'))) }
 app.use((error: any, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
+  if (error?.type === 'entity.too.large' && _req.path === '/api/torrents/file') return res.status(413).json({error:'Le fichier .torrent dépasse 16 Mio.'})
   console.error(error)
   res.status(400).json({ error: error?.message || 'Une erreur est survenue' })
 })
-app.listen(port, '0.0.0.0', () => console.log(`MoodFlix · http://0.0.0.0:${port}`))
+const server = app.listen(port, process.env.MOODFLIX_PROBE ? '127.0.0.1' : '0.0.0.0', () => {
+  const address = server.address()
+  if (address && typeof address !== 'string') {
+    console.log('MoodFlix · port', address.port)
+    process.send?.({port:address.port})
+  }
+})
 
 remoteEvents.on('key',touchUiActivity)
 startCecBridge()
-const refreshLibrary=async()=>{
-  if(isLibraryScanRunning()||isPlaybackActive()||!isUiIdle())return
-  try{await scanLibraries()}
-  catch(error:any){console.warn(`Actualisation automatique de la médiathèque reportée : ${error?.message||error}`)}
+let checkingDisks = false
+let lastFullScan = 0
+let observed = ''
+const known = new Map<string,string>()
+const refreshLibrary = async () => {
+  if (checkingDisks || isLibraryScanRunning()) return
+  checkingDisks = true
+  try {
+    const drives = process.platform === 'linux' ? await detectDrives() : []
+    const mounted = new Map(drives.filter(d => d.mountpoint && d.mountpoint !== '/').map(d => [d.mountpoint, d.device]))
+    const signature = JSON.stringify([...mounted].sort())
+    if (signature !== observed) {
+      updateUsbPresence(drives)
+      observed = signature
+    }
+    for (const dir of known.keys()) if (!mounted.has(dir)) known.delete(dir)
+    if (isPlaybackActive() || !isUiIdle()) return
+    if (Date.now() - lastFullScan >= 6 * 3600000) {
+      await scanLibraries([...mounted.keys()])
+      lastFullScan = Date.now()
+      for (const [dir,device] of mounted) known.set(dir,device)
+      return
+    }
+    for (const [dir, device] of mounted) {
+      if (known.get(dir) !== device) {
+        await scanMountedDrive(dir)
+        known.set(dir, device)
+      }
+    }
+  } catch (error) { console.warn('Analyse de la médiathèque reportée', error) }
+  finally { checkingDisks = false }
 }
-const initialLibraryRefresh=setTimeout(()=>void refreshLibrary(),20_000)
-initialLibraryRefresh.unref()
-const libraryRefreshTimer=setInterval(()=>void refreshLibrary(),30_000)
-libraryRefreshTimer.unref()
-startCompletedTorrentMonitor()
+if (!process.env.MOODFLIX_PROBE) {
+  setTimeout(() => void refreshLibrary(), 20000).unref()
+  setInterval(() => void refreshLibrary(), 30000).unref()
+  startCompletedTorrentMonitor()
+}

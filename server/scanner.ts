@@ -2,6 +2,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
+import {inspectFile} from './media-tracks.js'
 import { db, getSetting } from './db.js'
 import { cacheArtwork, lookupOmdb } from './omdb.js'
 
@@ -19,30 +20,31 @@ export function isVideoCandidate(filename:string){
   return VIDEO_EXTENSIONS.has(path.extname(filename).toLowerCase())
 }
 
-async function walk(dir:string,files:string[]=[],onFound?:(count:number)=>void):Promise<string[]>{
+async function walk(dir:string,files:string[]=[],onFound?:(count:number)=>void, unreadable:string[]=[]):Promise<string[]>{
   let entries:fs.Dirent[]
   try{entries=await fs.promises.readdir(dir,{withFileTypes:true})}catch{
-    try{const stat=await fs.promises.stat(dir);if(stat.isFile()&&isVideoCandidate(dir)){files.push(dir);onFound?.(files.length)}}catch{}
+    try{const stat=await fs.promises.stat(dir);if(stat.isFile()&&isVideoCandidate(dir)){files.push(dir);onFound?.(files.length)}else if(stat.isDirectory())unreadable.push(dir)}catch{unreadable.push(dir)}
     return files
   }
   for(const entry of entries){
     const full=path.join(dir,entry.name)
-    if(entry.isDirectory()&&!SKIPPED_DIRECTORIES.has(entry.name.toLowerCase()))await walk(full,files,onFound)
+    if(entry.isDirectory()&&!SKIPPED_DIRECTORIES.has(entry.name.toLowerCase()))await walk(full,files,onFound,unreadable)
     else if(entry.isFile()&&isVideoCandidate(entry.name)){files.push(full);onFound?.(files.length)}
     if(files.length&&files.length%50===0)await new Promise<void>(resolve=>setImmediate(resolve))
   }
   return files
 }
 
-export function parseLsblk(payload:any):DriveInfo[]{
+export function parseLsblk(payload:any,includeUnformatted=false):DriveInfo[]{
   const drives:DriveInfo[]=[]
   const visit=(node:any,parent:any={})=>{
     const transport=node.tran||parent.transport||'',removable=Number(node.rm||0)===1||Boolean(parent.removable),model=String(node.model||parent.model||'').trim(),size=Number(node.size||parent.size||0)
     const mountpoints=(Array.isArray(node.mountpoints)?node.mountpoints:[node.mountpoint]).filter((value:any)=>typeof value==='string'&&value)
     const device=String(node.path||node.name||'')
-    if(node.fstype&&device&&(transport==='usb'||removable)&&!['loop','rom'].includes(node.type)){
+    const showEmpty = includeUnformatted && !node.children?.length && ['disk','part'].includes(node.type)
+    if((node.fstype||showEmpty)&&device&&(transport==='usb'||removable)&&!['loop','rom'].includes(node.type)){
       const label=String(node.label||'').trim(),fallback=model||path.basename(device)
-      drives.push({id:device,device,name:label||fallback,label,model,size:Number(node.size||size),fileSystem:String(node.fstype),mountpoint:mountpoints[0]||'',mounted:Boolean(mountpoints[0])})
+      drives.push({id:device,device,name:label||fallback,label,model,size:Number(node.size||size),fileSystem:String(node.fstype||''),mountpoint:mountpoints[0]||'',mounted:Boolean(mountpoints[0])})
     }
     for(const child of node.children||[])visit(child,{transport,removable,model,size})
   }
@@ -50,11 +52,11 @@ export function parseLsblk(payload:any):DriveInfo[]{
   return drives.sort((a,b)=>a.name.localeCompare(b.name,'fr'))
 }
 
-export async function detectDrives():Promise<DriveInfo[]>{
+export async function detectDrives(includeUnformatted=false):Promise<DriveInfo[]>{
   if(process.platform==='win32')return[]
   try{
     const {stdout}=await execFileAsync('lsblk',['--json','--bytes','--output','NAME,PATH,TYPE,FSTYPE,LABEL,SIZE,MOUNTPOINTS,RM,TRAN,MODEL'],{timeout:8000,maxBuffer:2*1024*1024})
-    return parseLsblk(JSON.parse(stdout))
+    return parseLsblk(JSON.parse(stdout),includeUnformatted)
   }catch(error:any){throw new Error(`Impossible de détecter les disques USB : ${error?.message||'lsblk indisponible'}`)}
 }
 
@@ -86,13 +88,8 @@ export function parseMediaName(file:string){
   return{title:base.replace(/\b(19\d{2}|20\d{2})\b.*$/,'').trim(),kind:'movie' as const,seriesTitle:null,season:null,episode:null,year:year?+year[1]:null}
 }
 
-async function probeVideo(file:string):Promise<number>{
-  try{
-    const {stdout}=await execFileAsync('ffprobe',['-v','error','-select_streams','v:0','-show_entries','stream=codec_type:format=duration','-of','json',file],{timeout:10000,maxBuffer:1024*1024})
-    const data=JSON.parse(stdout) as {streams?:Array<{codec_type?:string}>;format?:{duration?:string}}
-    if(!data.streams?.some(stream=>stream.codec_type==='video'))return 0
-    return Math.round(Number(data.format?.duration)||0)
-  }catch{return 0}
+async function probeVideo(file:string,force:boolean):Promise<number>{
+  try { return (await inspectFile(file,force)).duration } catch { return 0 }
 }
 
 const canonicalPath=(value:string)=>{
@@ -109,13 +106,17 @@ export function unavailableMediaIds(rows:{id:number;path:string}[],directories:s
   }).map(row=>row.id)
 }
 
-function reconcileAvailability(directories:string[],scannedFiles:string[],all:boolean){
-  const rows=db.prepare('SELECT id,path FROM media WHERE path IS NOT NULL').all() as {id:number;path:string}[]
-  const ids=unavailableMediaIds(rows,directories,scannedFiles,all),update=db.prepare('UPDATE media SET available=0 WHERE id=?')
+let disconnectedMounts: string[] = []
+
+function reconcileAvailability(directories:string[],scannedFiles:string[],unreadable:string[]){
+  const rows=db.prepare('SELECT id,path FROM media WHERE path IS NOT NULL AND (available=1 OR disk_offline=1)').all() as {id:number;path:string}[]
+  const excluded = [...unreadable,...disconnectedMounts]
+  const readable = rows.filter(row => !excluded.some(dir => row.path === dir || row.path.startsWith(dir + path.sep)))
+  const ids=unavailableMediaIds(readable,directories,scannedFiles,false),update=db.prepare('UPDATE media SET available=0,disk_offline=0 WHERE id=?')
   db.transaction(()=>{for(const id of ids)update.run(id)})()
 }
 
-async function scanDirectories(directories:string[],resetAll:boolean,onProgress?:(progress:ScanProgress)=>void,lockAcquired=false,forceProbe=false){
+async function scanDirectories(directories:string[],onProgress?:(progress:ScanProgress)=>void,lockAcquired=false,forceProbe=false){
   if(!lockAcquired){
     if(scanRunning)throw new Error('Une analyse de la médiathèque est déjà en cours.')
     scanRunning=true
@@ -123,12 +124,13 @@ async function scanDirectories(directories:string[],resetAll:boolean,onProgress?
   try{
     let discovered=0
     onProgress?.({phase:'discovering',current:0,total:0,percent:0,found:0,enriched:0})
-    const files:string[]=[]
-    for(const directory of directories)await walk(directory,files,count=>{discovered=count;onProgress?.({phase:'discovering',current:count,total:0,percent:0,found:count,enriched:0})})
+    const files:string[]=[], unreadable:string[]=[]
+    for(const directory of directories)await walk(directory,files,count=>{discovered=count;onProgress?.({phase:'discovering',current:count,total:0,percent:0,found:count,enriched:0})},unreadable)
     const upsert=db.prepare(`INSERT INTO media(path,title,kind,series_title,season,episode,year,duration,genres,overview,available,file_size,file_mtime)
       VALUES(@path,@title,@kind,@seriesTitle,@season,@episode,@year,@duration,'[]','',1,@fileSize,@fileMtime)
-      ON CONFLICT(path) DO UPDATE SET available=1,title=CASE WHEN media.overview='' THEN excluded.title ELSE media.title END,kind=excluded.kind,series_title=COALESCE(media.series_title,excluded.series_title),season=excluded.season,episode=excluded.episode,year=COALESCE(excluded.year,media.year),duration=excluded.duration,file_size=excluded.file_size,file_mtime=excluded.file_mtime`)
-    const findMedia=db.prepare('SELECT overview,poster,duration,file_size,file_mtime FROM media WHERE path=?')
+      ON CONFLICT(path) DO UPDATE SET available=1,disk_offline=0,title=CASE WHEN media.overview='' THEN excluded.title ELSE media.title END,kind=excluded.kind,series_title=COALESCE(media.series_title,excluded.series_title),season=excluded.season,episode=excluded.episode,year=COALESCE(excluded.year,media.year),duration=excluded.duration,file_size=excluded.file_size,file_mtime=excluded.file_mtime`)
+    const findMedia=db.prepare('SELECT overview,poster,duration,file_size,file_mtime,available FROM media WHERE path=?')
+    const enrichEnabled = Boolean(getSetting('OMDB_API_KEY'))
     const enrich=db.prepare(`UPDATE media SET title=CASE WHEN overview='' THEN @title ELSE title END,series_title=COALESCE(@seriesTitle,series_title),year=COALESCE(@year,year),age_rating=@ageRating,genres=@genres,overview=CASE WHEN overview='' THEN @overview ELSE overview END,poster=CASE WHEN poster IS NULL OR poster='' THEN @poster ELSE poster END WHERE path=@path`)
     const updatePoster=db.prepare('UPDATE media SET poster=? WHERE path=?')
     let enriched=0,current=0,found=0
@@ -136,20 +138,22 @@ async function scanDirectories(directories:string[],resetAll:boolean,onProgress?
       const identity=parseMediaName(file)
       let latest:ScanProgress['latest']
       try{
-        const existing=findMedia.get(file) as {overview:string;poster:string|null;duration:number;file_size:number;file_mtime:number}|undefined
+        const existing=findMedia.get(file) as {overview:string;poster:string|null;duration:number;file_size:number;file_mtime:number;available:number}|undefined
         const stat=await fs.promises.stat(file)
-        const unchanged=Boolean(!forceProbe&&existing&&existing.file_size===stat.size&&existing.file_mtime===Math.round(stat.mtimeMs)&&existing.duration>=0)
-        const mediaDuration=unchanged?existing!.duration:await probeVideo(file)
+        const unchanged=Boolean(!forceProbe&&existing&&existing.file_size===stat.size&&existing.file_mtime===Math.round(stat.mtimeMs)&&existing.duration>0)
+        const mediaDuration=unchanged?existing!.duration:await probeVideo(file,forceProbe)
         found++
-        upsert.run({path:file,...identity,duration:mediaDuration,fileSize:stat.size,fileMtime:Math.round(stat.mtimeMs)})
+        if (!unchanged || !existing?.available) upsert.run({path:file,...identity,duration:mediaDuration,fileSize:stat.size,fileMtime:Math.round(stat.mtimeMs)})
         if(existing?.poster&&/^https?:\/\//i.test(existing.poster)){try{const cached=await cacheArtwork(existing.poster);if(cached!==existing.poster)updatePoster.run(cached,file)}catch{}}
         const lastAttempt=metadataAttempts.get(file)||0
-        if(getSetting('OMDB_API_KEY')&&(!existing?.overview||!existing?.poster)&&Date.now()-lastAttempt>=METADATA_RETRY_MS){
+        if(enrichEnabled&&(!existing?.overview||!existing?.poster)&&Date.now()-lastAttempt>=METADATA_RETRY_MS){
           metadataAttempts.set(file,Date.now())
           try{const metadata=await lookupOmdb(identity);if(metadata){enrich.run({path:file,...metadata,genres:JSON.stringify(metadata.genres)});enriched++}}catch{}
         }
-        const saved=findMedia.get(file) as {poster:string|null}|undefined
-        latest={title:identity.title,kind:identity.kind,poster:saved?.poster||undefined}
+        if (onProgress) {
+          const saved=findMedia.get(file) as {poster:string|null}|undefined
+          latest={title:identity.title,kind:identity.kind,poster:saved?.poster||undefined}
+        }
       }finally{
         current++
         onProgress?.({phase:'scanning',current,total:files.length,percent:files.length?Math.round(current/files.length*100):100,found,enriched,latest})
@@ -157,7 +161,15 @@ async function scanDirectories(directories:string[],resetAll:boolean,onProgress?
     }
     // Ne retire les anciens médias qu'après une analyse complète. La bibliothèque
     // reste ainsi visible pendant le parcours d'un disque externe volumineux.
-    reconcileAvailability(directories,files,resetAll)
+    if (process.platform === 'linux') {
+      // Recheck the mount table before marking files missing after a long USB scan.
+      try { updateUsbPresence(await detectDrives()) }
+      catch {
+        const roots = db.prepare('SELECT mountpoint FROM usb_mounts').all() as {mountpoint:string}[]
+        unreadable.push(...roots.map(row => row.mountpoint))
+      }
+    }
+    reconcileAvailability(directories,files,unreadable)
     const result={directories,found,enriched}
     onProgress?.({phase:'complete',current:files.length,total:files.length,percent:100,found,enriched})
     return result
@@ -175,7 +187,7 @@ export async function scanLibraries(extraDirs:string[]=[],force=false){
   const configured=getSetting('MEDIA_DIRS','/srv/media,/media,/mnt').split(',').map(value=>value.trim()).filter(Boolean)
   const downloadDirectory=getSetting('DOWNLOAD_DIR','/srv/media/downloads').trim()
   const directories=uniqueScanDirectories([...configured,downloadDirectory,...extraDirs])
-  return scanDirectories(directories,true,undefined,false,force)
+  return scanDirectories(directories,undefined,false,force)
 }
 
 export async function forceReindexLibraries(){
@@ -187,7 +199,7 @@ export async function forceReindexLibraries(){
 export async function scanDownloadedContent(contentPath:string){
   const resolved=path.resolve(contentPath)
   await fs.promises.access(resolved,fs.constants.R_OK)
-  return scanDirectories([resolved],false)
+  return scanDirectories([resolved])
 }
 
 export async function scanDrive(device:string,onProgress?:(progress:ScanProgress)=>void){
@@ -197,7 +209,24 @@ export async function scanDrive(device:string,onProgress?:(progress:ScanProgress
     const drive=await ensureDriveMounted(device)
     const downloadDirectory=getSetting('DOWNLOAD_DIR','/srv/media/downloads').trim()
     const directories=uniqueScanDirectories([drive.mountpoint,downloadDirectory])
-    const result=await scanDirectories(directories,false,onProgress,true)
+    const result=await scanDirectories(directories,onProgress,true)
     return{...result,drive}
   }finally{scanRunning=false}
+}
+
+// Remember mountpoints across restarts so an unplugged disk keeps its catalogue.
+export function updateUsbPresence(drives: DriveInfo[]) {
+  const mounted = new Set(drives.map(d => d.mountpoint).filter(dir => dir && dir !== '/'))
+  const remember = db.prepare('INSERT OR IGNORE INTO usb_mounts(mountpoint) VALUES(?)')
+  const offline = db.prepare('UPDATE media SET available=0,disk_offline=1 WHERE available=1 AND substr(path,1,length(?))=?')
+  db.transaction(() => {
+    for (const dir of mounted) remember.run(dir)
+    const remembered = db.prepare('SELECT mountpoint FROM usb_mounts').all() as {mountpoint:string}[]
+    disconnectedMounts = remembered.map(row => row.mountpoint).filter(dir => !mounted.has(dir))
+    for (const dir of disconnectedMounts) offline.run(dir + path.sep, dir + path.sep)
+  })()
+}
+
+export async function scanMountedDrive(mountpoint:string) {
+  return scanDirectories([mountpoint])
 }

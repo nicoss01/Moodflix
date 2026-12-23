@@ -205,3 +205,34 @@ button:focus-visible,a:focus-visible,input:focus-visible,select:focus-visible,[d
 .searchbar .primary { grid-row: 2; grid-column: 1; }
 .searchbar .qr-search-button { grid-row: 2; grid-column: 2; width: 48px; }
 .app-shell :is(button, input, select, a, [data-focus]) { scroll-margin-top: calc(var(--topbar-height, 76px) + 10px); }
+
+.storage-panel { margin: 20px 0; padding: 24px; background: #101e2c; border: 1px solid #304557; border-radius: 16px; }
+.storage-panel h2 { display:flex; gap:12px; align-items:center; margin:0 0 16px; }
+.storage-volume { display:grid; grid-template-columns:1fr auto; gap:6px 12px; margin-top:14px; }
+.storage-volume span { color:#b9c9d8; }
+.storage-volume small { display:block; font-size:.8rem; color:#adbdcc; font-weight:normal; overflow-wrap:anywhere; }
+.storage-volume meter { grid-column:1/-1; width:100%; height:18px; }
+.storage-volume meter::-webkit-meter-bar { background:#283948; border:0; }
+.storage-volume meter::-webkit-meter-optimum-value { background:#51cd9d; }
+.storage-volume meter::-webkit-meter-suboptimum-value { background:#edb259; }
+.disk-offline { display:inline-block; padding:4px 8px; border-radius:5px; background:#442b13; color:#ffd390; }
+.media-card>.disk-offline { position:absolute; top:8px; left:8px; z-index:2; }
+.track-overlay { position:absolute; z-index:10; inset:0; display:grid; place-items:center; background:#020712cf; }
+.track-menu,.player-recovery { width:min(460px,90vw); max-height:80vh; overflow:auto; display:grid; gap:9px; padding:24px; border-radius:16px; background:#142335; color:white; }
+.track-menu h2,.track-menu h3 { margin:6px 0; }
+.track-menu button,.player-recovery button,.group-suggestions button { display:flex; align-items:center; justify-content:space-between; gap:10px; padding:12px 16px; border-radius:8px; color:white; background:#22364c; text-align:left; }
+.track-menu [aria-pressed=true] { background:#583041; }
+.player-recovery { position:absolute; z-index:4; left:50%; top:50%; transform:translate(-50%,-50%); }
+.track-notice { position:absolute; left:5vw; top:12vh; color:white; background:#152435; padding:9px; }
+.group-suggestions { display:grid; gap:8px; margin-top:12px; }
+.group-suggestions button { flex-flow:column; align-items:flex-start; }
+.group-suggestions span { font-size:.9em; color:#cad4de; }
+#recommend-modal .modal { max-height:90vh; overflow:auto; }
+@media(max-width:600px){.storage-volume{grid-template-columns:1fr}}
+
+.torrent-file-upload { margin:20px 0; padding-bottom:20px; border-bottom:1px solid #334960; }
+.torrent-file-upload input[hidden] { display:none; }
+.torrent-file-upload button { width:100%; min-height:48px; display:flex; align-items:center; justify-content:center; gap:9px; border:1px solid #52677e; background:#1b3044; color:white; border-radius:9px; font-weight:700; }
+.torrent-file-upload button:disabled { opacity:.65; }
+.torrent-file-upload p { margin:10px 0 0; overflow-wrap:anywhere; }
+.torrent-file-upload [role="alert"] { color:#ffb6bd; }

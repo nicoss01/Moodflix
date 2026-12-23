@@ -2,9 +2,29 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { assertQbitAddResponse, buildQbitHeaders, buildTorznabUrl, extractTorrentLink, resolveQbitBase, testQbit, torrentContentExists } from './torrents.js'
+import { assertQbitAddResponse, buildQbitHeaders, buildTorznabUrl, extractTorrentLink, resolveQbitBase, testQbit, torrentContentExists, uploadTorrentFile } from './torrents.js'
 
 afterEach(()=>vi.restoreAllMocks())
+
+describe('import depuis un téléphone', () => {
+  const bytes = Buffer.concat([Buffer.from('d4:infod6:lengthi1e4:name1:x12:piece lengthi16384e6:pieces20:'),Buffer.alloc(20,0xff),Buffer.from('ee')])
+  it('envoie le fichier binaire à qBittorrent avec la catégorie et le dossier configurés', async () => {
+    const fetch = vi.spyOn(globalThis,'fetch').mockResolvedValue(new Response('Ok.'))
+    await expect(uploadTorrentFile(bytes)).resolves.toEqual({ok:true})
+    const [url,init] = fetch.mock.calls[0]
+    expect(String(url)).toMatch(/\/api\/v2\/torrents\/add$/)
+    const form = init!.body as FormData
+    expect(form.get('category')).toBe('moodflix')
+    expect(form.get('savepath')).toBeTruthy()
+    expect(Buffer.from(await (form.get('torrents') as Blob).arrayBuffer())).toEqual(bytes)
+  })
+  it('signale un fichier incorrect et un refus du client',async () => {
+    const fetch = vi.spyOn(globalThis,'fetch').mockResolvedValue(new Response('Fails.'))
+    await expect(uploadTorrentFile(Buffer.from('document'))).rejects.toThrow('valides')
+    expect(fetch).not.toHaveBeenCalled()
+    await expect(uploadTorrentFile(bytes)).rejects.toThrow('refusé')
+  })
+})
 
 describe('buildTorznabUrl', () => {
   it('conserve les paramètres de l’indexeur et ajoute la clé Torznab', () => {
