@@ -2,7 +2,7 @@ import {trackCardPosition} from './card-position'
 import {BandwidthPanel} from './BandwidthPanel'
 import {StoragePanel} from './StoragePanel'
 import {MAX_TORRENT_BYTES} from '../shared/torrent-file'
-import {startTransition, useEffect, useMemo, useRef, useState} from 'react'
+import {startTransition, useCallback, useEffect, useMemo, useRef, useState} from 'react'
 import {createPortal} from 'react-dom'
 import {Routes, Route, useOutlet, useLocation, useNavigate, NavLink, Navigate} from 'react-router-dom'
 import {ArrowLeft, Check, ChevronDown, ChevronLeft, ChevronRight, CircleUserRound, Dice5, Download, Eye, EyeOff, Film, Gamepad2, Gauge, GitCommitHorizontal, HardDrive, Headphones, Home, Info, Keyboard, LoaderCircle, Menu, MonitorCog, Pause, PawPrint, Play, Plus, Power, QrCode, RefreshCw, Rocket, Search, Send, Settings, ShieldCheck, SkipBack, SkipForward, Sparkles, Star, Trash2, TriangleAlert, Tv, Upload, UserPlus, UserRound, Volume2, VolumeX, X} from 'lucide-react'
@@ -2331,6 +2331,11 @@ function trackName(track: TrackChoice, index: number) {
 }
 
 function Player({profile}: {profile: Profile | null}) {
+  const {pathname} = useLocation()
+  return <PlayerSession key={pathname} profile={profile}/>
+}
+
+function PlayerSession({profile}: {profile: Profile | null}) {
   const nav = useNavigate(),
     {pathname,state} = useLocation(),
     id = pathname.split('/').pop()!
@@ -2351,6 +2356,8 @@ function Player({profile}: {profile: Profile | null}) {
     }>({previous: null, next: null})
   const [tracks,setTracks] = useState<MediaTracks>({audio:[],subtitles:[]})
   const [compact,setCompact] = useState(false)
+  const [streamRevision,setStreamRevision] = useState(0)
+  const lastRecovery = useRef(-Infinity)
   const stalls = useRef<number[]>([])
   const direct = tracks.mode === 'direct'
   const [audio,setAudio] = useState('0'), [subtitle,setSubtitle] = useState('')
@@ -2373,6 +2380,17 @@ function Player({profile}: {profile: Profile | null}) {
     playOnLoad = useRef(true),
     lastSaved = useRef(0),
     openedSaved = useRef(false)
+  const attachVideo = useCallback((element:HTMLVideoElement | null) => {
+    if (!element) return
+    video.current = element
+    element.src = element.dataset.src!
+    return () => {
+      video.current = null
+      element.pause()
+      element.removeAttribute('src')
+      element.load()
+    }
+  }, [])
   useEffect(() => {
     let active = true
     openedSaved.current = false
@@ -2558,6 +2576,50 @@ function Player({profile}: {profile: Profile | null}) {
       setCompact(true)
     }
   }
+  useEffect(() => {
+    if (!ready || direct || playbackError || resumeFailed) return
+    let position = -1
+    let advanced = performance.now()
+    let sampleAt = advanced, frames = 0, dropped = 0
+    const timer = setInterval(() => {
+      const v = video.current
+      const now = performance.now()
+      if (v && tracks.mode === 'transcode' && !compact && !v.paused && now - sampleAt >= 6000) {
+        const quality = v.getVideoPlaybackQuality?.()
+        if (quality) {
+          const count = quality.totalVideoFrames - frames
+          const losses = quality.droppedVideoFrames - dropped
+          frames = quality.totalVideoFrames
+          dropped = quality.droppedVideoFrames
+          if (count >= 30 && losses > count * 0.2 && !v.seeking) {
+            positionRef.current = playbackStart + v.currentTime
+            setPlaybackStart(positionRef.current)
+            setCompact(true)
+            return
+          }
+        }
+        sampleAt = now
+      }
+      if (!v || (v.paused && v.readyState > 0) || v.ended || v.seeking || !playOnLoad.current || v.currentTime !== position) {
+        position = v?.currentTime ?? -1
+        advanced = now
+        return
+      }
+      if (now - advanced < 12000) return
+      if (now - lastRecovery.current < 60000) {
+        v.pause()
+        setPlaybackError(true)
+        return
+      }
+      lastRecovery.current = now
+      const current = playbackStart + v.currentTime
+      positionRef.current = current
+      setPlaybackStart(current)
+      if (tracks.mode === 'transcode') setCompact(true)
+      setStreamRevision(n => n + 1)
+    }, 2000)
+    return () => clearInterval(timer)
+  }, [ready,direct,playbackError,resumeFailed,playbackStart,tracks.mode,compact,streamRevision,audio])
   const ended = () => {
     finished.current = true
     setPlaying(false)
@@ -2578,7 +2640,7 @@ function Player({profile}: {profile: Profile | null}) {
   const progress = Math.min(100, Math.max(0, (time / Math.max(1, duration)) * 100))
   return createPortal(
     <main className="player" style={mediaArt(item?.backdrop || item?.poster || 'gradient:interstellar')}>
-      {ready && !resumeFailed && item?.path && <video key={`${id}:${playbackStart}:${audio}:${attempt}`} ref={video} onError={() => {setPlaying(false); setPlaybackError(true)}} src={direct ? `/api/media/${id}/raw` : `/api/media/${id}/stream?start=${playbackStart}&audio=${audio}${compact ? '&quality=compact' : ''}`} preload="auto" onWaiting={e => onWaiting(e.currentTarget)} playsInline onLoadedMetadata={(e) => loaded(e.currentTarget)} onVolumeChange={(e) => setMuted(e.currentTarget.muted || e.currentTarget.volume === 0)} onPlay={() => setPlaying(true)} onPause={() => setPlaying(false)} onTimeUpdate={(e) => updateTime(e.currentTarget)} onEnded={ended}>
+      {ready && !resumeFailed && item?.path && <video key={`${id}:${playbackStart}:${audio}:${attempt}:${streamRevision}:${compact}`} ref={attachVideo} onError={e => {if (video.current === e.currentTarget) {setPlaying(false); setPlaybackError(true)}}} data-src={direct ? `/api/media/${id}/raw` : `/api/media/${id}/stream?start=${playbackStart}&audio=${audio}${compact ? '&quality=compact' : ''}`} preload="auto" onWaiting={e => onWaiting(e.currentTarget)} playsInline onLoadedMetadata={(e) => loaded(e.currentTarget)} onVolumeChange={(e) => setMuted(e.currentTarget.muted || e.currentTarget.volume === 0)} onPlay={() => setPlaying(true)} onPause={() => setPlaying(false)} onTimeUpdate={(e) => updateTime(e.currentTarget)} onEnded={ended}>
         {subtitle && <track key={subtitle} kind="subtitles" default src={'/api/media/'+id+'/subtitles?track='+encodeURIComponent(subtitle)}
           onError={() => setTrackNotice('Sous-titres indisponibles. Essayez une autre piste.')}
           onLoad={event => {

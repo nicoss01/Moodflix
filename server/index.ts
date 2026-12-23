@@ -225,7 +225,15 @@ app.get('/api/media/:id/stream', async (req, res) => {
   })
   res.once('close', () => {
     endPlayback()
-    if (ffmpeg.exitCode === null && !ffmpeg.killed) ffmpeg.kill()
+    ffmpeg.stdout.unpipe(res)
+    ffmpeg.stdout.destroy()
+    if (ffmpeg.exitCode !== null || ffmpeg.signalCode !== null) return
+    ffmpeg.kill('SIGTERM')
+    const deadline = setTimeout(() => {
+      if (ffmpeg.exitCode === null && ffmpeg.signalCode === null) ffmpeg.kill('SIGKILL')
+    }, 1500)
+    deadline.unref()
+    ffmpeg.once('close', () => clearTimeout(deadline))
   })
 })
 
