@@ -1,4 +1,5 @@
 import {trackCardPosition} from './card-position'
+import {BandwidthPanel} from './BandwidthPanel'
 import {StoragePanel} from './StoragePanel'
 import {MAX_TORRENT_BYTES} from '../shared/torrent-file'
 import {startTransition, useEffect, useMemo, useRef, useState} from 'react'
@@ -3529,8 +3530,6 @@ function SettingsScreen() {
     ['TORZNAB_API_KEY', 'Clé API Torznab', ''],
     ['OMDB_API_KEY', 'Clé API OMDb', ''],
     ['TMDB_API_KEY', 'Clé API TMDB', ''],
-    ['DOWNLOAD_LIMIT', 'Limite réception (Ko/s)', '0'],
-    ['UPLOAD_LIMIT', 'Limite envoi (Ko/s)', '0'],
   ]
   const finish = () => api.completeOnboarding().then(() => setFinished(true))
   const forceReindex = async () => {
@@ -3609,6 +3608,7 @@ function SettingsScreen() {
           <NavLink ref={usersLink} data-focus className="manage-users-link" to={'/settings/profiles' + (onboarding ? '?onboarding=1' : '')} state={{fromSettings:true}}>
             <UserRound/> Gérer les utilisateurs <ChevronRight/>
           </NavLink>
+          <BandwidthPanel />
           <StoragePanel />
           <UpdatePanel />
           {!onboarding && <SystemPanel />}

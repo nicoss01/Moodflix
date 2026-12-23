@@ -84,6 +84,31 @@ async function qbit(path: string, init: RequestInit = {}) {
   return response
 }
 
+export async function readBandwidthLimits() {
+  const options = {signal: AbortSignal.timeout(8000)}
+  const mode = (await (await qbit('/api/v2/transfer/speedLimitsMode', options)).text()).trim()
+  if (mode !== '0' && mode !== '1') throw new Error('Mode de débit qBittorrent illisible.')
+  const alternative = mode === '1'
+  const prefs = await (await qbit('/api/v2/app/preferences', options)).json()
+  const rates = alternative ? [prefs.alt_dl_limit, prefs.alt_up_limit] : [prefs.dl_limit, prefs.up_limit]
+  if (!rates.every(Number.isSafeInteger)) throw new Error('Limites qBittorrent illisibles.')
+  const [download, upload] = rates.map(bytes => Math.max(0, Math.round(bytes / 1024)))
+  return {download, upload, alternative}
+}
+
+export async function applyBandwidthLimits(download:number, upload:number, alternative:boolean) {
+  const prefix = alternative ? 'alt_' : ''
+  const values = { [prefix + 'dl_limit']: download * 1024, [prefix + 'up_limit']: upload * 1024 }
+  await qbit('/api/v2/app/setPreferences', {
+    method: 'POST', signal: AbortSignal.timeout(8000),
+    body: new URLSearchParams({json: JSON.stringify(values)})
+  })
+  const actual = await readBandwidthLimits()
+  if (actual.alternative !== alternative || actual.download !== download || actual.upload !== upload)
+    throw new Error('Les limites actives ont changé. Rechargez les valeurs de qBittorrent.')
+  return actual
+}
+
 export async function listTorrents(force=false) {
   if(!force&&torrentCacheAt&&Date.now()-torrentCacheAt<TORRENT_CACHE_MS)return torrentCache
   if(torrentRequest)return torrentRequest

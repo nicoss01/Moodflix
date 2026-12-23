@@ -2,9 +2,30 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import {applyBandwidthLimits} from './torrents.js'
 import { assertQbitAddResponse, buildQbitHeaders, buildTorznabUrl, extractTorrentLink, resolveQbitBase, testQbit, torrentContentExists, uploadTorrentFile } from './torrents.js'
 
 afterEach(()=>vi.restoreAllMocks())
+
+describe('limites globales qBittorrent', () => {
+  it.each([false, true])('applique et relit le profil alternatif=%s', async alternative => {
+    const prefix = alternative ? 'alt_' : ''
+    const prefs = {[prefix+'dl_limit']:524288, [prefix+'up_limit']:0}
+    const fetch = vi.spyOn(globalThis,'fetch')
+      .mockResolvedValueOnce(new Response(''))
+      .mockResolvedValueOnce(new Response(alternative ? '1' : '0'))
+      .mockResolvedValueOnce(Response.json(prefs))
+    await expect(applyBandwidthLimits(512,0,alternative)).resolves.toEqual({download:512,upload:0,alternative})
+    const [url, init] = fetch.mock.calls[0]
+    expect(String(url)).toMatch(/\/app\/setPreferences$/)
+    expect(JSON.parse((init!.body as URLSearchParams).get('json')!)).toEqual(prefs)
+  })
+  it('signale un plafond ignoré par le client', async () => {
+    vi.spyOn(globalThis,'fetch').mockResolvedValueOnce(new Response(''))
+      .mockResolvedValueOnce(new Response('0')).mockResolvedValueOnce(Response.json({dl_limit:0,up_limit:0}))
+    await expect(applyBandwidthLimits(512,0,false)).rejects.toThrow('limites actives')
+  })
+})
 
 describe('import depuis un téléphone', () => {
   const bytes = Buffer.concat([Buffer.from('d4:infod6:lengthi1e4:name1:x12:piece lengthi16384e6:pieces20:'),Buffer.alloc(20,0xff),Buffer.from('ee')])

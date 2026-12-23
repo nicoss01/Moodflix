@@ -10,7 +10,7 @@ import QRCode from 'qrcode'
 import { z } from 'zod'
 import { db, getSetting, setSetting } from './db.js'
 import { detectDrives, updateUsbPresence, scanMountedDrive, forceReindexLibraries, isLibraryScanRunning, scanDrive, scanLibraries, type ScanProgress } from './scanner.js'
-import { addTorrent, uploadTorrentFile, deleteTorrent, listTorrents, redownloadTorrent, searchTorznab, testQbit, testTorznab, torrentContentExists } from './torrents.js'
+import { applyBandwidthLimits, readBandwidthLimits, addTorrent, uploadTorrentFile, deleteTorrent, listTorrents, redownloadTorrent, searchTorznab, testQbit, testTorznab, torrentContentExists } from './torrents.js'
 import { startCompletedTorrentMonitor } from './torrent-importer.js'
 import { beginPlaybackStream, isPlaybackActive, touchPlayback } from './playback-state.js'
 import { isUiIdle, touchUiActivity } from './activity-state.js'
@@ -363,6 +363,16 @@ app.post('/api/settings/torznab/test', async (req, res, next) => {
 app.post('/api/settings/omdb/test', async (req, res, next) => {
   try { res.json(await testOmdb(z.object({ apiKey:z.string() }).parse(req.body).apiKey)) }
   catch (e) { next(e) }
+})
+app.get('/api/settings/bandwidth', async (_req, res, next) => {
+  try { res.json(await readBandwidthLimits()) } catch (e) { next(e) }
+})
+app.put('/api/settings/bandwidth', async (req, res, next) => {
+  const rate = z.number().int().min(0).max(2097151)
+  const limits = z.object({download:rate, upload:rate, alternative:z.boolean()}).safeParse(req.body)
+  if (!limits.success) { res.status(400).json({error:'Saisissez des débits entiers entre 0 et 2 097 151 Kio/s.'}); return }
+  const {download, upload, alternative} = limits.data
+  try { res.json(await applyBandwidthLimits(download, upload, alternative)) } catch (e) { next(e) }
 })
 app.post('/api/settings/qbittorrent/test',async(req,res,next)=>{
   try{const data=z.object({url:z.string().trim().optional(),username:z.string().optional(),password:z.string().optional()}).parse(req.body);res.json(await testQbit(data.url,data.username,data.password))}
