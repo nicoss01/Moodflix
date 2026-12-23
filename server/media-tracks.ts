@@ -6,21 +6,24 @@ import {db} from './db.js'
 import {playbackMode, type Track} from './video-stream.js'
 
 const run = promisify(execFile)
-type Probe = {tracks: Track[]; duration: number}
+type Probe = {version: number; tracks: Track[]; duration: number}
 const pending = new Map<string, Promise<Probe>>()
 
 export async function inspectFile(file: string, force=false): Promise<Probe> {
   const {size, mtimeMs} = await fs.stat(file)
   const row = db.prepare('SELECT payload FROM file_probes WHERE path=? AND size=? AND mtime=?').get(file, size, mtimeMs) as {payload: string} | undefined
-  if (row && !force) return JSON.parse(row.payload)
+  if (row && !force) {
+    const cached: Probe = JSON.parse(row.payload)
+    if (cached.version === 2) return cached
+  }
   const key = JSON.stringify([file, size, mtimeMs])
   const existing = pending.get(key)
   if (existing) return existing
   const task = run('ffprobe', ['-v', 'error', '-show_entries',
-    'format=duration:stream=index,codec_type,codec_name,pix_fmt,width,height:stream_disposition=attached_pic:stream_tags=language,title',
+    'format=duration:stream=index,codec_type,codec_name,pix_fmt,width,height,channels,channel_layout:stream_disposition=attached_pic:stream_tags=language,title',
     '-of', 'json', file], {timeout: 15000}).then(({stdout}) => {
     const data = JSON.parse(stdout)
-    const info: Probe = {tracks: data.streams || [], duration: Math.round(Number(data.format?.duration) || 0)}
+    const info: Probe = {version: 2, tracks: data.streams || [], duration: Math.round(Number(data.format?.duration) || 0)}
     db.prepare('INSERT OR REPLACE INTO file_probes(path,size,mtime,payload) VALUES(?,?,?,?)').run(file, size, mtimeMs, JSON.stringify(info))
     return info
   }).finally(() => pending.delete(key))
@@ -35,11 +38,14 @@ function language(code = '') {
 }
 
 export async function mediaTracks(file: string) {
-  const {tracks} = await inspectFile(file).catch(() => ({tracks:[] as Track[]}))
+  const {tracks, duration} = await inspectFile(file).catch(() => ({tracks:[] as Track[], duration:0}))
+  const video = tracks.find(t => t.codec_type === 'video' && !t.disposition?.attached_pic)
   const option = (track: Track, index: number) => ({
     id: String(index), language: language(track.tags?.language), title: track.tags?.title || '',
   })
-  const audio = tracks.filter(t => t.codec_type === 'audio').map(option)
+  const audio = tracks.filter(t => t.codec_type === 'audio').map((t, i) => ({
+    ...option(t, i), codec:t.codec_name, channels:t.channels, layout:t.channel_layout,
+  }))
   const subtitles = tracks.filter(t => t.codec_type === 'subtitle' && textCodecs.has(t.codec_name || ''))
     .map(t => ({...option(t, t.index!), id: 'embedded-' + t.index}))
   const stem = path.parse(file).name
@@ -52,7 +58,7 @@ export async function mediaTracks(file: string) {
     const label = base.slice(stem.length + 1)
     subtitles.push({id: 'file-' + name, language: language(label.split('.')[0]), title: label || 'SRT'})
   }
-  return {audio, subtitles, mode:playbackMode(file,tracks)}
+  return {audio, subtitles, duration, video:video && {width:video.width, height:video.height, codec:video.codec_name}, mode:playbackMode(file,tracks)}
 }
 
 export async function subtitlesVtt(file: string, id: string) {

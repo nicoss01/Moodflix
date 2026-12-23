@@ -973,11 +973,15 @@ function HomeScreen({profile}: {profile: Profile | null}) {
   const movies = recommendationPool.filter((item) => item.kind === 'movie').slice(0, 12)
   const series = recommendationPool.filter((item) => item.kind === 'series').slice(0, 12)
   const resuming = Boolean(continueItems[0] && hero?.id === continueItems[0].id)
+  const resumeArt = hero?.poster || hero?.backdrop
   return (
     <div className="home-content">
       {hero ? (
-        <section className="hero" style={mediaArt(hero.backdrop || hero.poster)}>
-          <div className="hero-noise" />
+        <section className={resuming ? 'hero resume-hero' : 'hero'} style={resuming ? undefined : mediaArt(hero.backdrop || hero.poster)}>
+          {resuming ? <>
+            <div className="resume-background" aria-hidden="true" style={mediaArt(resumeArt)} />
+            {resumeArt && <div aria-hidden="true" className={'resume-art' + (!hero.poster ? ' landscape' : '')} style={mediaArt(resumeArt)} />}
+          </> : <div className="hero-noise" />}
           <div className="hero-copy">
             <div className="eyebrow">
               <b>{resuming ? 'À REPRENDRE' : hero.kind === 'movie' ? 'Film' : 'Série'}</b>
@@ -1975,6 +1979,33 @@ function CatalogDetailPage({profile}: {profile: Profile | null}) {
   )
 }
 
+function FileDetails({item}: {item:Media}) {
+  const [info,setInfo] = useState<MediaTracks | null>(null)
+  const [failed,setFailed] = useState(false)
+  useEffect(() => {
+    let active = true
+    if (item.path && !item.disk_offline) api.tracks(String(item.id)).then(result => {
+      if (active) setInfo(result)
+    }).catch(() => { if (active) setFailed(true) })
+    return () => {active = false}
+  }, [item.id,item.path,item.disk_offline])
+  const duration = info?.duration || item.duration
+  const minutes = Math.round(duration / 60)
+  const length = duration < 60 ? duration + ' s' : minutes < 60 ? minutes + ' min' : Math.floor(minutes / 60) + ' h ' + String(minutes % 60).padStart(2,'0')
+  const video = info?.video
+  function language(track:TrackChoice) {
+    if (track.language === 'und') return track.title || 'Langue non renseignée'
+    try {return languageNames.of(track.language) || track.language} catch {return track.language}
+  }
+  return <div className="file-details">
+    {duration > 0 && <span><b>Durée</b> {length}</span>}
+    {video && <span><b>Vidéo</b> {[video.width && video.height && `${video.width} × ${video.height}`, video.codec?.toUpperCase()].filter(Boolean).join(' · ')}</span>}
+    {info?.audio.map(t => <span key={t.id}><b>Audio</b> {[language(t),t.codec?.toUpperCase(),t.layout === 'stereo' ? 'stéréo' : t.layout || (t.channels && t.channels + ' canaux')].filter(Boolean).join(' · ')}</span>)}
+    {!!info?.subtitles.length && <span><b>Sous-titres</b> {[...new Set(info.subtitles.map(language))].join(', ')}</span>}
+    {(failed || item.disk_offline || !item.path || (info && !video && !info.audio.length)) ? <span>Informations techniques indisponibles</span> : !info && <span>Lecture des informations du fichier…</span>}
+  </div>
+}
+
 function MediaDetailPage({profile}: {profile: Profile | null}) {
   const nav = useNavigate(),
     {pathname,state} = useLocation(),
@@ -2043,6 +2074,7 @@ function MediaDetailPage({profile}: {profile: Profile | null}) {
           </div>
           <p>{item.overview || 'Aucun résumé disponible pour le moment.'}</p>
           {item.disk_offline ? <p>Disque déconnecté · Rebranchez le disque pour lancer la lecture.</p> : null}
+          <FileDetails key={item.id} item={item}/>
           <div className="local-detail-actions">
             <button data-focus className="primary" onClick={() => nav(`/watch/${item.id}`,{state:{fromDetail:true}})}>
               <Play /> Regarder
@@ -2072,6 +2104,7 @@ function SeriesDetailPage({profile}: {profile: Profile | null}) {
   const nav = useNavigate(),
     location = useLocation(),
     title = new URLSearchParams(location.search).get('title') || ''
+  const [detailsId,setDetailsId] = useState<number | null>(null)
   const [series, setSeries] = useState<SeriesGroup | null>(null),
     [season, setSeason] = useState(1),
     [related, setRelated] = useState<Recommendation[]>([]),
@@ -2197,7 +2230,7 @@ function SeriesDetailPage({profile}: {profile: Profile | null}) {
                 </span>
                 <WatchStatus item={episode} episode />
                 <Play />
-              </LocalMediaCard><div className="episode-file-actions"><button data-focus aria-label={`Masquer ${episode.title}`} title="Masquer l’épisode" onClick={() => setManagedAction({item: episode, action: 'hide'})}><EyeOff/></button><button data-focus className="danger" aria-label={`Supprimer ${episode.title}`} title="Supprimer l’épisode" onClick={() => setManagedAction({item: episode, action: 'delete'})}><Trash2/></button></div></div>
+              </LocalMediaCard><div className="episode-file-actions"><button data-focus aria-label={`Informations sur ${episode.title}`} title="Informations du fichier" aria-expanded={detailsId === episode.id} onClick={() => setDetailsId(detailsId === episode.id ? null : episode.id)}><Info/></button><button data-focus aria-label={`Masquer ${episode.title}`} title="Masquer l’épisode" onClick={() => setManagedAction({item: episode, action: 'hide'})}><EyeOff/></button><button data-focus className="danger" aria-label={`Supprimer ${episode.title}`} title="Supprimer l’épisode" onClick={() => setManagedAction({item: episode, action: 'delete'})}><Trash2/></button></div>{detailsId === episode.id && <FileDetails item={episode}/>}</div>
             ))}
           </div>
         </section>

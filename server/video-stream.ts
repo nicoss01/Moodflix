@@ -7,6 +7,8 @@ export type Track = {
   pix_fmt?: string
   width?: number
   height?: number
+  channels?: number
+  channel_layout?: string
   disposition?: {attached_pic?: number}
   tags?: {language?: string; title?: string}
 }

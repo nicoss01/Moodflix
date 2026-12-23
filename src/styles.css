@@ -243,3 +243,19 @@ button:focus-visible,a:focus-visible,input:focus-visible,select:focus-visible,[d
 }
 .manage-users-link svg,.profiles-back svg { width:20px; }
 .profiles-back { margin-left:auto; }
+
+.hero.resume-hero { display:flex; align-items:center; gap:clamp(20px,4vw,70px); isolation:isolate; background:#101923; }
+.resume-background { position:absolute; inset:-48px; filter:blur(36px) brightness(.53); pointer-events:none; }
+.resume-hero::after { pointer-events:none; background:linear-gradient(0deg,#050b13,transparent 36%),linear-gradient(90deg,transparent,#050b1366); }
+.resume-art { position:relative; z-index:1; flex:0 0 clamp(120px,16vw,240px); aspect-ratio:2/3; border-radius:12px; box-shadow:0 10px 35px #0008; }
+.resume-art.landscape { aspect-ratio:16/9; }
+.resume-hero .hero-copy { min-width:0; }
+.resume-hero .hero-resume-progress { max-width:100%; }
+.file-details { display:flex; flex-wrap:wrap; gap:8px 18px; margin:12px 0; color:#e4e9ef; font-size:clamp(14px,1.15vw,19px); }
+.file-details b { color:#abbaca; margin-right:4px; }
+.episode-management-row > .file-details { grid-column:1/-1; margin:0 0 10px; padding:12px 16px; background:#15202e; border-radius:8px; }
+@media(max-width:600px) {
+  .hero.resume-hero { flex-direction:column; align-items:flex-start; gap:14px; }
+  .resume-art { flex:none; width:95px; }
+  .resume-hero .hero-copy { padding-top:0; width:100%; }
+}
