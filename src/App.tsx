@@ -1,7 +1,7 @@
 import {startTransition, useEffect, useMemo, useRef, useState} from 'react'
 import {createPortal} from 'react-dom'
 import {Routes, Route, useLocation, useNavigate, NavLink, Navigate} from 'react-router-dom'
-import {ArrowLeft, Captions, Check, ChevronDown, ChevronLeft, ChevronRight, CircleUserRound, Dice5, Download, Eye, EyeOff, Film, Gamepad2, Gauge, GitCommitHorizontal, HardDrive, Headphones, Home, Info, Keyboard, Languages, ListVideo, LoaderCircle, MonitorCog, Pause, PawPrint, Play, Plus, Power, QrCode, RefreshCw, Rocket, Search, Send, Settings, ShieldCheck, SkipBack, SkipForward, Sparkles, Star, Subtitles, Trash2, TriangleAlert, Tv, Upload, UserPlus, UserRound, Volume2, VolumeX, X} from 'lucide-react'
+import {ArrowLeft, Check, ChevronDown, ChevronLeft, ChevronRight, CircleUserRound, Dice5, Download, Eye, EyeOff, Film, Gamepad2, Gauge, GitCommitHorizontal, HardDrive, Headphones, Home, Info, Keyboard, LoaderCircle, Menu, MonitorCog, Pause, PawPrint, Play, Plus, Power, QrCode, RefreshCw, Rocket, Search, Send, Settings, ShieldCheck, SkipBack, SkipForward, Sparkles, Star, Trash2, TriangleAlert, Tv, Upload, UserPlus, UserRound, Volume2, VolumeX, X} from 'lucide-react'
 import {api, type DriveInfo, type DriveScan, type EpisodeLink, type Media, type OmdbTestResult, type Profile, type ProfilePreferences, type QbitTestResult, type Recommendation, type SeriesGroup, type TorrentJob, type TorrentResult, type TorznabTestResult, type UpdateStatus} from './api'
 
 const art: Record<string, string> = {
@@ -34,6 +34,36 @@ function Logo({compact = false}: {compact?: boolean}) {
   )
 }
 
+function navigationControls(scope: ParentNode) {
+  return [...scope.querySelectorAll<HTMLElement>('[data-focus],button,a[href],input,select,textarea')]
+    .filter(node => !node.matches(':disabled,[type="hidden"]') && !node.closest('[inert],[aria-hidden="true"]') &&
+      node.getClientRects().length > 0 && getComputedStyle(node).visibility === 'visible')
+}
+
+function directionalTarget(current: HTMLElement, nodes: HTMLElement[], key: string) {
+  const source = current.getBoundingClientRect()
+  const horizontal = key === 'ArrowLeft' || key === 'ArrowRight'
+  const sign = key === 'ArrowLeft' || key === 'ArrowUp' ? -1 : 1
+  let best: HTMLElement | undefined
+  let bestScore = Infinity
+  for (const node of nodes) {
+    if (node === current) continue
+    const rect = node.getBoundingClientRect()
+    const dx = (rect.left + rect.right - source.left - source.right) / 2
+    const dy = (rect.top + rect.bottom - source.top - source.bottom) / 2
+    const sameRow = Math.min(source.bottom, rect.bottom) - Math.max(source.top, rect.top) >= Math.min(source.height, rect.height) / 2
+    const forward = sign * (horizontal ? dx : dy)
+    if (forward <= 0 || horizontal !== sameRow) continue
+    const columnGap = Math.max(0, source.left - rect.right, rect.left - source.right)
+    const score = horizontal ? forward + Math.abs(dy) : forward + columnGap * 2 + Math.abs(dx) * 0.1
+    if (score < bestScore) {
+      bestScore = score
+      best = node
+    }
+  }
+  return best
+}
+
 function useRemoteNavigation() {
   const location = useLocation(),
     navigate = useNavigate()
@@ -41,7 +71,7 @@ function useRemoteNavigation() {
     window.scrollTo({top: 0, left: 0, behavior: 'auto'})
     const activeModal = () => [...document.querySelectorAll<HTMLElement>('[data-tv-modal]')].find((element) => !element.classList.contains('modal-wrap') || element.classList.contains('open')) || null
     const focusFirst = () => {
-      if (!(document.activeElement instanceof HTMLElement) || document.activeElement === document.body) (document.querySelector('[data-focus]') as HTMLElement)?.focus()
+      if (document.activeElement === document.body) navigationControls(activeModal() || document)[0]?.focus()
     }
     const timer = setTimeout(focusFirst, 80)
     let previousFocus: HTMLElement | null = null,
@@ -51,7 +81,9 @@ function useRemoteNavigation() {
       if (modal && !lastModal) previousFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null
       if (modal && modal !== lastModal) {
         lastModal = modal
-        requestAnimationFrame(() => modal.querySelector<HTMLElement>('[data-focus]:not([disabled])')?.focus())
+        requestAnimationFrame(() => {
+          if (modal.isConnected && !modal.contains(document.activeElement)) navigationControls(modal)[0]?.focus()
+        })
       } else if (!modal && lastModal) {
         lastModal = null
         if (previousFocus?.isConnected) previousFocus.focus()
@@ -67,11 +99,11 @@ function useRemoteNavigation() {
     })
     syncModalFocus()
     const onKey = (event: KeyboardEvent) => {
-      if (event.type === 'keyup') return
+      if (event.defaultPrevented || event.isComposing || event.altKey || event.ctrlKey || event.metaKey) return
       const target = event.target as HTMLElement
       const modal = activeModal()
       if (event.key === 'Tab' && modal) {
-        const nodes = [...modal.querySelectorAll<HTMLElement>('[data-focus]:not([disabled])')].filter((node) => node.offsetParent !== null)
+        const nodes = navigationControls(modal)
         if (nodes.length) {
           event.preventDefault()
           const index = Math.max(0, nodes.indexOf(document.activeElement as HTMLElement))
@@ -80,15 +112,16 @@ function useRemoteNavigation() {
         return
       }
       const readOnlyTrigger = target instanceof HTMLInputElement && target.readOnly && (event.key === 'Enter' || event.key === ' ')
-      const editableText = (target instanceof HTMLInputElement && !target.readOnly) || target instanceof HTMLTextAreaElement
+      const textField = target instanceof HTMLTextAreaElement || (target instanceof HTMLInputElement && ['text', 'search', 'url', 'tel', 'email', 'password'].includes(target.type))
+      const editableText = textField && !target.readOnly
       const selectControl = target instanceof HTMLSelectElement ? target : null
       const remoteKey = Boolean((event as KeyboardEvent & {moodflixRemote?: boolean}).moodflixRemote)
       if (remoteKey && (editableText || selectControl) && event.key === 'Backspace') {
         event.preventDefault()
         const scope = modal || document
         const source = target.getBoundingClientRect()
-        const candidate = [...scope.querySelectorAll<HTMLElement>('[data-focus]:not([disabled])')]
-          .filter((node) => node !== target && node.offsetParent !== null && !((node instanceof HTMLInputElement && !node.readOnly) || node instanceof HTMLTextAreaElement || node instanceof HTMLSelectElement))
+        const candidate = navigationControls(scope)
+          .filter((node) => node !== target && !node.matches('input:not([readonly]),textarea,select'))
           .map((node) => {
             const rect = node.getBoundingClientRect()
             return {node, distance: Math.hypot(rect.left + rect.width / 2 - (source.left + source.width / 2), rect.top + rect.height / 2 - (source.top + source.height / 2))}
@@ -98,9 +131,20 @@ function useRemoteNavigation() {
         candidate?.focus()
         return
       }
-      if (remoteKey && selectControl && (event.key === 'ArrowUp' || event.key === 'ArrowDown')) {
+      const horizontal = event.key === 'ArrowLeft' || event.key === 'ArrowRight'
+      const vertical = event.key === 'ArrowUp' || event.key === 'ArrowDown'
+      if (horizontal && editableText) {
+        // Les événements HDMI-CEC synthétiques ne déplacent pas le curseur natif.
+        if (remoteKey && target.selectionStart !== null && target.selectionEnd !== null) {
+          const position = event.key === 'ArrowLeft' ? target.selectionStart - 1 : target.selectionEnd + 1
+          const next = Math.max(0, Math.min(target.value.length, position))
+          target.setSelectionRange(next, next)
+        }
+        return
+      }
+      if (horizontal && selectControl) {
         event.preventDefault()
-        const direction = event.key === 'ArrowUp' ? -1 : 1
+        const direction = event.key === 'ArrowLeft' ? -1 : 1
         const nextIndex = Math.max(0, Math.min(selectControl.options.length - 1, selectControl.selectedIndex + direction))
         if (nextIndex !== selectControl.selectedIndex) {
           selectControl.selectedIndex = nextIndex
@@ -118,8 +162,7 @@ function useRemoteNavigation() {
         else navigate(-1)
         return
       }
-      const remoteControlArrow = remoteKey && (editableText || selectControl) && ['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown'].includes(event.key)
-      if (['INPUT', 'TEXTAREA', 'SELECT', 'VIDEO'].includes(target?.tagName) && !readOnlyTrigger && !remoteControlArrow) return
+      if (target?.matches?.('input,textarea,select,video') && !readOnlyTrigger && !horizontal && !vertical) return
       if (event.key === 'Enter' || event.key === ' ') {
         const active = document.activeElement as HTMLElement
         if (active?.matches('button,a,[role="button"],input[readonly]')) {
@@ -128,39 +171,28 @@ function useRemoteNavigation() {
         }
         return
       }
-      if (!['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown'].includes(event.key)) return
+      if (!horizontal && !vertical) return
       const current = document.activeElement as HTMLElement
       const scope = modal || document
-      const nodes = [...scope.querySelectorAll<HTMLElement>('[data-focus]:not([disabled])')].filter((n) => n.offsetParent !== null)
+      const nodes = navigationControls(scope)
       if (!nodes.length) return
-      const source = current?.getBoundingClientRect?.() || nodes[0].getBoundingClientRect()
+      event.preventDefault()
+      if (!nodes.includes(current)) {
+        nodes[0].focus()
+        return
+      }
       const direction = event.key.replace('Arrow', '').toLowerCase()
       const focusTarget = current?.getAttribute(`data-focus-${direction}`)
       if (focusTarget) {
-        const explicit = document.querySelector<HTMLElement>(focusTarget)
-        if (explicit) {
-          event.preventDefault()
+        const explicit = scope.querySelector<HTMLElement>(focusTarget)
+        if (explicit && nodes.includes(explicit)) {
           explicit.focus()
           return
         }
       }
-      const candidate = nodes
-        .filter((n) => n !== current)
-        .map((n) => {
-          const r = n.getBoundingClientRect(),
-            dx = r.left + r.width / 2 - (source.left + source.width / 2),
-            dy = r.top + r.height / 2 - (source.top + source.height / 2)
-          const valid = direction === 'left' ? dx < 0 : direction === 'right' ? dx > 0 : direction === 'up' ? dy < 0 : dy > 0
-          const primary = direction === 'left' || direction === 'right' ? Math.abs(dx) : Math.abs(dy),
-            cross = direction === 'left' || direction === 'right' ? Math.abs(dy) : Math.abs(dx)
-          return {n, valid, score: primary + cross * 2.2}
-        })
-        .filter((x) => x.valid)
-        .sort((a, b) => a.score - b.score)[0]
-      if (candidate) {
-        event.preventDefault()
-        candidate.n.focus()
-      }
+      const candidate = directionalTarget(current, nodes, event.key)
+      if (candidate) candidate.focus()
+      else if (textField && vertical) current.blur()
     }
     window.addEventListener('keydown', onKey)
     const remote = new EventSource('/api/remote/events')
@@ -171,7 +203,7 @@ function useRemoteNavigation() {
       }
       if (key === 'MediaPlayPause' && type === 'keydown') window.dispatchEvent(new CustomEvent('moodflix:playpause'))
       else {
-        const remoteEvent = new KeyboardEvent(type, {key, bubbles: true})
+        const remoteEvent = new KeyboardEvent(type, {key, bubbles: true, cancelable: true})
         Object.defineProperty(remoteEvent, 'moodflixRemote', {value: true})
         ;(document.activeElement instanceof HTMLElement ? document.activeElement : window).dispatchEvent(remoteEvent)
       }
@@ -187,6 +219,7 @@ function useRemoteNavigation() {
 
 function App() {
   useRemoteNavigation()
+  const {pathname} = useLocation()
   const [profile, setProfile] = useState<Profile | null>(() => {
     try {
       return JSON.parse(localStorage.getItem('moodflix-profile') || 'null')
@@ -271,7 +304,7 @@ function App() {
         <Route path="/torrent-search" element={<TorrentRemoteSearch />} />
         <Route path="/recommendation-preferences" element={<RecommendationPreferencesPage />} />
         <Route path="/settings" element={<SettingsScreen />} />
-        <Route path="/watch/:id" element={<Player profile={profile} />} />
+        <Route path="/watch/:id" element={<Player key={pathname} profile={profile} />} />
         <Route path="*" element={<Navigate to="/" replace />} />
       </Routes>
       <ScreenSaverController />
@@ -568,33 +601,42 @@ function Clock() {
 }
 function Header({profile, onChoose}: {profile: Profile | null; onChoose: (profile: Profile) => void}) {
   const [gameOpen, setGameOpen] = useState(false)
+  const [menuOpen, setMenuOpen] = useState(false)
   return (
     <>
       <header className="topbar">
         <Logo compact />
         <nav>
           <ProfileSwitcher profile={profile} onChoose={onChoose} />
-          <NavLink data-focus to="/home">
-            <Home /> Accueil
-          </NavLink>
-          <NavLink data-focus to="/recommendations">
-            <Sparkles /> Recommandations
-          </NavLink>
-          <NavLink data-focus to="/movies">
-            <Film /> Films
-          </NavLink>
-          <NavLink data-focus to="/series">
-            <Tv /> Séries
-          </NavLink>
-          <NavLink data-focus data-focus-down="#torrent-search-input" to="/torrents">
-            <Download /> Torrent
-          </NavLink>
-          <button data-focus onClick={() => setGameOpen(true)}>
-            <Dice5 /> Qui aura la télécommande ?
+          <button data-focus className="navigation-trigger" aria-expanded={menuOpen} aria-haspopup="dialog" onClick={() => setMenuOpen(open => !open)}>
+            <Menu /> Menu
           </button>
-          <NavLink data-focus to="/settings">
-            <Settings /> Paramètres
-          </NavLink>
+          {menuOpen && (
+            <div className="navigation-menu" data-tv-modal role="dialog" aria-label="Menu principal">
+              <NavLink data-focus onClick={() => setMenuOpen(false)} to="/home">
+                <Home /> Accueil
+              </NavLink>
+              <NavLink data-focus onClick={() => setMenuOpen(false)} to="/recommendations">
+                <Sparkles /> Recommandations
+              </NavLink>
+              <NavLink data-focus onClick={() => setMenuOpen(false)} to="/movies">
+                <Film /> Films
+              </NavLink>
+              <NavLink data-focus onClick={() => setMenuOpen(false)} to="/series">
+                <Tv /> Séries
+              </NavLink>
+              <NavLink data-focus onClick={() => setMenuOpen(false)} to="/torrents">
+                <Download /> Torrent
+              </NavLink>
+              <button data-focus onClick={() => {setMenuOpen(false); setGameOpen(true)}}>
+                <Dice5 /> Qui aura la télécommande ?
+              </button>
+              <NavLink data-focus onClick={() => setMenuOpen(false)} to="/settings">
+                <Settings /> Paramètres
+              </NavLink>
+              <button data-focus data-modal-close onClick={() => setMenuOpen(false)}><X /> Fermer</button>
+            </div>
+          )}
         </nav>
         <Clock />
       </header>
@@ -2105,7 +2147,7 @@ function SeriesDetailPage({profile}: {profile: Profile | null}) {
           </div>
           <p>{series.overview || 'Aucun résumé disponible pour le moment.'}</p>
           <div className="local-detail-actions">
-            <button id="play-season" data-focus data-focus-down="#episode-first" className="primary" onClick={() => episodes[0] && nav(`/watch/${episodes[0].id}`)}>
+            <button id="play-season" data-focus className="primary" onClick={() => episodes[0] && nav(`/watch/${episodes[0].id}`)}>
               <Play /> Lire la saison
             </button>
             <button data-focus disabled={enriching} onClick={refreshMetadata}>
@@ -2229,6 +2271,7 @@ function Player({profile}: {profile: Profile | null}) {
     id = pathname.split('/').pop()!
   const [item, setItem] = useState<Media | null>(null),
     [playing, setPlaying] = useState(false),
+    [playbackError, setPlaybackError] = useState(false),
     [time, setTime] = useState(0),
     [duration, setDuration] = useState(1),
     [playbackStart, setPlaybackStart] = useState(0),
@@ -2242,16 +2285,20 @@ function Player({profile}: {profile: Profile | null}) {
       next: EpisodeLink | null
     }>({previous: null, next: null})
   const video = useRef<HTMLVideoElement>(null),
-    playbackStartRef = useRef(0),
+    positionRef = useRef(0),
+    finished = useRef(false),
+    playOnLoad = useRef(true),
     lastSaved = useRef(0),
     openedSaved = useRef(false)
   useEffect(() => {
     let active = true
     openedSaved.current = false
     lastSaved.current = 0
-    playbackStartRef.current = 0
+    positionRef.current = 0
+    finished.current = false
     setPlaybackStart(0)
     setItem(null)
+    setPlaybackError(false)
     setTime(0)
     setDuration(1)
     setNextIn(null)
@@ -2261,7 +2308,7 @@ function Player({profile}: {profile: Profile | null}) {
       const [next, progress] = await Promise.all([api.mediaById(id), profile ? api.progress(profile.id, +id) : Promise.resolve({position: 0, completed: false})])
       if (!active) return
       const resume = progress.completed ? 0 : Math.min(progress.position, Math.max(0, next.duration - 1))
-      playbackStartRef.current = resume
+      positionRef.current = resume
       setPlaybackStart(resume)
       setTime(resume)
       setDuration(next.duration > 0 ? next.duration : 1)
@@ -2283,23 +2330,28 @@ function Player({profile}: {profile: Profile | null}) {
     }
   }, [])
   useEffect(() => {
-    if (!showUi) return
-    const t = setTimeout(() => setShowUi(false), 5000)
-    return () => clearTimeout(t)
-  }, [showUi])
-  useEffect(() => {
-    const reveal = () => setShowUi(true)
-    window.addEventListener('keydown', reveal)
+    let timer: ReturnType<typeof setTimeout>
+    const reveal = () => {
+      setShowUi(true)
+      clearTimeout(timer)
+      if (playing) timer = setTimeout(() => setShowUi(false), 5000)
+    }
+    reveal()
+    window.addEventListener('keydown', reveal, true)
+    window.addEventListener('pointermove', reveal)
     window.addEventListener('pointerdown', reveal)
     return () => {
-      window.removeEventListener('keydown', reveal)
+      clearTimeout(timer)
+      window.removeEventListener('keydown', reveal, true)
+      window.removeEventListener('pointermove', reveal)
       window.removeEventListener('pointerdown', reveal)
     }
-  }, [])
+  }, [playing, id])
   const toggle = () => {
     const v = video.current
     if (!v) return
-    if (v.paused) v.play()
+    playOnLoad.current = v.paused
+    if (v.paused) void v.play().catch(() => setPlaying(false))
     else v.pause()
   }
   const toggleMute = () => {
@@ -2325,8 +2377,8 @@ function Player({profile}: {profile: Profile | null}) {
   }, [item])
   useEffect(
     () => () => {
-      const current = playbackStartRef.current + (video.current?.currentTime || 0)
-      if (profile && item && current > 0)
+      const current = positionRef.current
+      if (profile && item && current > 0 && !finished.current)
         void api.saveProgress({
           profileId: profile.id,
           mediaId: item.id,
@@ -2338,16 +2390,16 @@ function Player({profile}: {profile: Profile | null}) {
   )
   const format = (v: number) => new Date(Math.max(0, Number.isFinite(v) ? v : 0) * 1000).toISOString().slice(v >= 3600 ? 11 : 14, 19)
   const loaded = (v: HTMLVideoElement) => {
-    v.defaultMuted = false
-    v.muted = false
+    v.muted = muted
     if (v.volume === 0) v.volume = 1
-    setMuted(false)
+    setPlaybackError(false)
     const measured = Number.isFinite(v.duration) && v.duration > 0 ? v.duration : 0
     setDuration(item?.duration || measured || duration)
-    void v.play().catch(() => setPlaying(false))
+    if (playOnLoad.current) void v.play().catch(() => setPlaying(false))
   }
   const updateTime = (v: HTMLVideoElement) => {
     const current = playbackStart + (Number.isFinite(v.currentTime) ? v.currentTime : 0)
+    positionRef.current = current
     setTime(current)
     const total = duration > 1 ? duration : item?.duration || 0,
       remaining = total - current
@@ -2366,13 +2418,20 @@ function Player({profile}: {profile: Profile | null}) {
   }
   const seekTo = (position: number) => {
     const next = Math.max(0, Math.min(Math.max(0, duration - 1), position))
-    playbackStartRef.current = next
-    setPlaybackStart(next)
+    const v = video.current
+    const relative = next - playbackStart
+    const buffered = v && Array.from({length: v.buffered.length}, (_, i) => i)
+      .some(i => relative >= v.buffered.start(i) && relative < v.buffered.end(i))
+    if (v && buffered) v.currentTime = relative
+    else setPlaybackStart(next)
+    positionRef.current = next
+    openedSaved.current = false
     setTime(next)
     setNextIn(null)
     setShowUi(true)
   }
   const ended = () => {
+    finished.current = true
     setPlaying(false)
     if (profile && item)
       api.saveProgress({
@@ -2390,72 +2449,57 @@ function Player({profile}: {profile: Profile | null}) {
   }
   const progress = Math.min(100, Math.max(0, (time / Math.max(1, duration)) * 100))
   return createPortal(
-    <main className="player" onPointerMove={() => setShowUi(true)} style={mediaArt(item?.backdrop || item?.poster || 'gradient:interstellar')}>
-      {item?.path && <video key={`${id}:${playbackStart}`} ref={video} src={`/api/media/${id}/stream?start=${Math.floor(playbackStart)}`} playsInline autoPlay onLoadedMetadata={(e) => loaded(e.currentTarget)} onVolumeChange={(e) => setMuted(e.currentTarget.muted || e.currentTarget.volume === 0)} onPlay={() => setPlaying(true)} onPause={() => setPlaying(false)} onTimeUpdate={(e) => updateTime(e.currentTarget)} onEnded={ended} />}
+    <main className="player" style={mediaArt(item?.backdrop || item?.poster || 'gradient:interstellar')}>
+      {item?.path && <video key={`${id}:${playbackStart}`} ref={video} onError={() => {setPlaying(false); setPlaybackError(true)}} src={`/api/media/${id}/stream?start=${playbackStart}`} playsInline onLoadedMetadata={(e) => loaded(e.currentTarget)} onVolumeChange={(e) => setMuted(e.currentTarget.muted || e.currentTarget.volume === 0)} onPlay={() => setPlaying(true)} onPause={() => setPlaying(false)} onTimeUpdate={(e) => updateTime(e.currentTarget)} onEnded={ended} />}
       <div className={`player-shade ${showUi ? 'show' : ''}`}>
         <header>
-          <button data-focus onClick={exitPlayer} aria-label="Retour à la fiche">
-            <ArrowLeft />
-          </button>
           <h1>{item?.title || 'Chargement…'}</h1>
-          <div className="player-header-actions">
+        </header>
+        {playbackError ? (
+          <section className="player-center" role="alert"><p>Impossible de lire la vidéo. Vérifiez le fichier et la disponibilité de FFmpeg sur le serveur.</p></section>
+        ) : item && !item.path && (
+          <section className="player-center"><p>Mode aperçu — ajoutez le fichier à votre bibliothèque pour démarrer la lecture.</p></section>
+        )}
+        <footer>
+          <div className="player-timeline-row">
+            <span>{format(time)}</span>
+            <input
+              id="player-timeline"
+              data-focus
+              autoFocus
+              data-focus-down="#player-toggle"
+              aria-label="Position de lecture"
+              type="range"
+              step="10"
+              min="0"
+              max={Math.max(1, duration)}
+              value={Math.min(time, Math.max(1, duration))}
+              style={{'--player-progress': `${progress}%`} as any}
+              onKeyDown={(event) => {
+                if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') {
+                  event.preventDefault()
+                  seekTo(time + (event.key === 'ArrowRight' ? 10 : -10))
+                }
+              }}
+              onChange={(e) => seekTo(+e.target.value)}
+            />
+            <span>{format(duration)}</span>
+          </div>
+          <div className="player-controls">
+            <button data-focus data-focus-up="#player-timeline" id="player-toggle" onClick={toggle} aria-label={playing ? 'Pause' : 'Lecture'}>
+              {playing ? <Pause /> : <Play />}
+            </button>
+            <button data-focus data-focus-up="#player-timeline" onClick={toggleMute} aria-label={muted ? 'Activer le son' : 'Couper le son'}>
+              {muted ? <VolumeX /> : <Volume2 />}
+            </button>
             {neighbors.previous && (
-              <button data-focus onClick={() => goEpisode(neighbors.previous)} aria-label="Épisode précédent" title="Épisode précédent">
-                <SkipBack />
-              </button>
+              <button data-focus data-focus-up="#player-timeline" onClick={() => goEpisode(neighbors.previous)} aria-label="Épisode précédent"><SkipBack /></button>
             )}
             {neighbors.next && (
-              <button data-focus onClick={() => goEpisode(neighbors.next)} aria-label="Épisode suivant" title="Épisode suivant">
-                <SkipForward />
-              </button>
+              <button data-focus data-focus-up="#player-timeline" onClick={() => goEpisode(neighbors.next)} aria-label="Épisode suivant"><SkipForward /></button>
             )}
-            <button data-focus aria-label="Sous-titres">
-              <Captions />
-            </button>
-            <button data-focus aria-label="Langue audio">
-              <Languages />
-            </button>
+            <button data-focus data-focus-up="#player-timeline" onClick={exitPlayer} aria-label="Retour à la fiche"><ArrowLeft /></button>
           </div>
-        </header>
-        <section className="player-center">
-          <button data-focus onClick={toggle}>
-            {playing ? <Pause fill="currentColor" /> : <Play fill="currentColor" />}
-          </button>
-          {!item?.path && <p>Mode aperçu — ajoutez le fichier à votre bibliothèque pour démarrer la lecture.</p>}
-        </section>
-        <footer>
-          <button data-focus data-focus-right="#player-timeline" onClick={toggle}>
-            {playing ? <Pause /> : <Play />}
-          </button>
-          <span>{format(time)}</span>
-          <input
-            id="player-timeline"
-            data-focus
-            aria-label="Position de lecture"
-            type="range"
-            step="10"
-            min="0"
-            max={Math.max(1, duration)}
-            value={Math.min(time, Math.max(1, duration))}
-            style={{'--player-progress': `${progress}%`} as any}
-            onKeyDown={(event) => {
-              if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') {
-                event.preventDefault()
-                seekTo(time + (event.key === 'ArrowRight' ? 10 : -10))
-              }
-            }}
-            onChange={(e) => seekTo(+e.target.value)}
-          />
-          <span>{format(duration)}</span>
-          <button data-focus>
-            <Subtitles />
-          </button>
-          <button data-focus onClick={toggleMute} aria-label={muted ? 'Activer le son' : 'Couper le son'}>
-            {muted ? <VolumeX /> : <Volume2 />}
-          </button>
-          <button data-focus>
-            <ListVideo />
-          </button>
         </footer>
       </div>
       {nextIn !== null && neighbors.next && (

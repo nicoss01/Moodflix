@@ -104,4 +104,4 @@ La mise à jour automatique exige un historique en avance rapide et un dépôt l
 - `scripts/` — installation Lite et lancement du kiosque minimal ;
 - `systemd/` — services de l'API et de l'affichage TV sans bureau.
 
-Pour une lecture directe maximale, privilégiez H.264/H.265 dans MP4. Les MKV et pistes audio non prises en charge par Chromium nécessiteront, dans une prochaine étape, un moteur libmpv ou un transcodage FFmpeg.
+Pour les MKV, MoodFlix utilise FFmpeg pour diffuser un MP4 compatible avec Chromium. Il conserve la vidéo H.264 8 bits 4:2:0 jusqu’au Full HD et convertit les autres pistes vidéo en H.264, jusqu’à 720p. Le transcodage s’effectue pendant la lecture et sa fluidité dépend du Raspberry Pi et du fichier source.

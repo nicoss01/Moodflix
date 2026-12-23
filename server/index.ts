@@ -3,9 +3,8 @@ import cors from 'cors'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { promisify } from 'node:util'
 import { EventEmitter } from 'node:events'
-import { execFile, spawn } from 'node:child_process'
+import { spawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import QRCode from 'qrcode'
 import { z } from 'zod'
@@ -22,6 +21,7 @@ import { getProfilePreferences, getRecommendationsForProfile, getRelated, getTre
 import { hasBeenWatched, WATCHED_RATIO } from './progress.js'
 import { findEpisodeNeighbors, type EpisodeLink } from './episodes.js'
 import { forceEnrichMedia, forceEnrichSeries } from './enrichment.js'
+import { inspectTracks, streamArguments } from './video-stream.js'
 
 const app = express()
 const port = Number(process.env.PORT || 4242)
@@ -29,7 +29,6 @@ const torrentSearchEvents = new EventEmitter()
 const preferenceEvents = new EventEmitter()
 type LibraryScanJob={id:string;device:string;status:'waiting'|'running'|'complete'|'error';phase:'mounting'|ScanProgress['phase'];current:number;total:number;percent:number;found:number;enriched:number;recent:NonNullable<ScanProgress['latest']>[];error?:string}
 const libraryScanJobs=new Map<string,LibraryScanJob>()
-const execFileAsync=promisify(execFile)
 app.use(cors())
 app.use(express.json({ limit: '2mb' }))
 app.use('/api/artwork',express.static(artworkDir,{maxAge:'30d',immutable:true}))
@@ -179,28 +178,34 @@ function streamMediaFile(req:any,res:any,file:string){
   fs.createReadStream(file, { start, end }).pipe(res)
 }
 
-async function firstAudioCodec(file:string){
-  try{const {stdout}=await execFileAsync('ffprobe',['-v','error','-select_streams','a:0','-show_entries','stream=codec_name','-of','default=nw=1:nk=1',file],{timeout:8000});return stdout.trim().toLowerCase()}
-  catch{return ''}
-}
-
 app.get('/api/media/:id/stream', async (req, res) => {
   const item = db.prepare('SELECT path FROM media WHERE id=?').get(req.params.id) as { path?: string } | undefined
   if (!item?.path || !fs.existsSync(item.path)) return res.status(404).json({ error: 'Fichier indisponible' })
-  const codec=await firstAudioCodec(item.path),start=Math.max(0,Number(req.query.start)||0)
-  const browserAudio=['aac','mp3','opus','vorbis','flac'].includes(codec)
-  if(start<.5&&(!codec||browserAudio))return streamMediaFile(req,res,item.path)
+  const requested = Number(req.query.start)
+  const start = Number.isFinite(requested) ? Math.max(0, requested) : 0
+  const args = streamArguments(item.path, start, await inspectTracks(item.path))
+  if (res.destroyed) return
+  if (!args) return streamMediaFile(req, res, item.path)
 
-  // FFmpeg démarre directement au timecode demandé. Cela rend la reprise et le
-  // déplacement fiables même pour les pistes AC3/E-AC3/DTS non décodées par Chromium.
-  res.status(200).set({'Content-Type':'video/mp4','Cache-Control':'no-store','X-MoodFlix-Audio':'transcoded','X-MoodFlix-Start':String(start)})
-  const endPlayback=beginPlaybackStream()
-  const ffmpeg=spawn('ffmpeg',['-hide_banner','-loglevel','error',...(start>=.5?['-ss',String(start)]:[]),'-i',item.path,'-map','0:v:0','-map','0:a:0?','-sn','-dn','-c:v','copy','-c:a','aac','-ac','2','-b:a','192k','-avoid_negative_ts','make_zero','-movflags','frag_keyframe+empty_moov+default_base_moof','-f','mp4','pipe:1'],{stdio:['ignore','pipe','pipe']})
-  ffmpeg.stdout.pipe(res)
-  ffmpeg.stderr.on('data',chunk=>console.error(`[ffmpeg audio] ${String(chunk).trim()}`))
-  ffmpeg.on('error',error=>{console.error('[ffmpeg audio]',error);if(!res.headersSent)res.status(500).end()})
-  res.on('close',()=>{endPlayback();if(!ffmpeg.killed)ffmpeg.kill('SIGTERM')})
-  res.on('finish',endPlayback)
+  res.set({'Content-Type': 'video/mp4', 'Cache-Control': 'no-store', 'X-MoodFlix-Start': String(start)})
+  const endPlayback = beginPlaybackStream()
+  const ffmpeg = spawn('ffmpeg', args, {stdio: ['ignore', 'pipe', 'pipe']})
+  ffmpeg.stdout.pipe(res, {end: false})
+  ffmpeg.stderr.on('data', chunk => console.error(`[ffmpeg] ${String(chunk).trim()}`))
+  const fail = () => {
+    if (res.destroyed || res.writableEnded) return
+    if (res.headersSent) res.destroy()
+    else res.status(500).json({error: 'Impossible de préparer la vidéo.'})
+  }
+  ffmpeg.on('error', fail)
+  ffmpeg.on('close', code => {
+    if (code !== 0) fail()
+    else if (!res.destroyed) res.end()
+  })
+  res.once('close', () => {
+    endPlayback()
+    if (ffmpeg.exitCode === null && !ffmpeg.killed) ffmpeg.kill()
+  })
 })
 
 app.get('/api/media/:id/raw', (req, res) => {
