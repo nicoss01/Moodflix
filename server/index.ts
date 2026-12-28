@@ -11,7 +11,7 @@ import QRCode from 'qrcode'
 import { z } from 'zod'
 import { db, getSetting, setSetting } from './db.js'
 import { detectDrives, updateUsbPresence, scanMountedDrive, forceReindexLibraries, isLibraryScanRunning, scanDrive, scanLibraries, type ScanProgress } from './scanner.js'
-import { applyBandwidthLimits, readBandwidthLimits, addTorrent, uploadTorrentFile, deleteTorrent, listTorrents, redownloadTorrent, searchTorznab, testQbit, testTorznab, torrentContentExists } from './torrents.js'
+import { applyBandwidthLimits, readBandwidthLimits, addTorrent, uploadTorrentFile, setTorrentPaused, deleteTorrent, listTorrents, redownloadTorrent, searchTorznab, testQbit, testTorznab, torrentContentExists } from './torrents.js'
 import { startCompletedTorrentMonitor } from './torrent-importer.js'
 import { beginPlaybackStream, isPlaybackActive, touchPlayback } from './playback-state.js'
 import { isUiIdle, touchUiActivity } from './activity-state.js'
@@ -372,7 +372,12 @@ app.post('/api/torrents/file', express.raw({type:TORRENT_MIME,limit:MAX_TORRENT_
   if (!req.is(TORRENT_MIME) || !Buffer.isBuffer(req.body)) return res.status(415).json({error:'Sélectionnez un fichier .torrent.'})
   res.status(201).json(await uploadTorrentFile(req.body))
 })
-app.delete('/api/torrents/:hash',async(req,res,next)=>{try{const hash=z.string().regex(/^[a-f0-9]{40,64}$/i).parse(req.params.hash);await deleteTorrent(hash);db.prepare('DELETE FROM torrent_imports WHERE hash=?').run(hash);res.json({ok:true})}catch(e){next(e)}})
+app.put('/api/torrents/:hash/paused',async(req,res)=>{
+  const hash=z.string().regex(/^[a-f0-9]{40,64}$/i).parse(req.params.hash)
+  const {paused}=z.object({paused:z.boolean()}).parse(req.body)
+  res.json(await setTorrentPaused(hash,paused))
+})
+app.delete('/api/torrents/:hash',async(req,res,next)=>{try{const hash=z.string().regex(/^[a-f0-9]{40,64}$/i).parse(req.params.hash);const {deleteFiles}=z.object({confirm:z.literal(true),deleteFiles:z.boolean().default(false)}).parse(req.body);await deleteTorrent(hash,deleteFiles);db.prepare('DELETE FROM torrent_imports WHERE hash=?').run(hash);res.json({ok:true})}catch(e){next(e)}})
 app.post('/api/torrents/:hash/redownload',async(req,res,next)=>{try{const hash=z.string().regex(/^[a-f0-9]{40,64}$/i).parse(req.params.hash);res.json(await redownloadTorrent(hash))}catch(e){next(e)}})
 app.get('/api/torrents/search/qr', async (_req, res) => {
   const url = `http://${localIp()}:${port}/torrent-search`

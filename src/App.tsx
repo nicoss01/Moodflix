@@ -3040,6 +3040,8 @@ function Torrents() {
       text: string
     } | null>(null),
     [added, setAdded] = useState<Set<string>>(new Set()),
+    [removing,setRemoving] = useState<TorrentJob|null>(null),
+    [deleteFiles,setDeleteFiles] = useState(false),
     [torrentAction, setTorrentAction] = useState('')
   const resultsRef = useRef<HTMLDivElement>(null),
     noticeTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
@@ -3164,16 +3166,21 @@ function Torrents() {
     if (noticeTimer.current) clearTimeout(noticeTimer.current)
     noticeTimer.current = setTimeout(() => setNotice(null), 7000)
   }
-  const manageTorrent = async (job: TorrentJob, action: 'delete' | 'redownload') => {
+  const manageTorrent = async (job: TorrentJob, action: 'delete' | 'redownload' | 'pause' | 'resume') => {
     const actionKey = `${action}:${job.hash}`
     setTorrentAction(actionKey)
     try {
-      if (action === 'delete') await api.deleteTorrent(job.hash)
-      else await api.redownloadTorrent(job.hash)
+      if (action === 'delete') {
+        await api.deleteTorrent(job.hash,deleteFiles)
+        setRemoving(null)
+      } else if (action === 'redownload') await api.redownloadTorrent(job.hash)
+      else await api.setTorrentPaused(job.hash,action === 'pause')
       setJobs(await api.torrents())
       setNotice({
         type: 'success',
-        text: action === 'delete' ? `« ${job.name} » a été retiré de qBittorrent. Les fichiers locaux sont conservés.` : `Vérification de « ${job.name} » lancée. Les morceaux manquants vont être retéléchargés.`,
+        text: action === 'pause' ? `Pause demandée pour « ${job.name} ».`
+          : action === 'resume' ? `Reprise demandée pour « ${job.name} ».`
+          : action === 'delete' ? `« ${job.name} » a été retiré de qBittorrent.` : `Vérification de « ${job.name} » lancée. Les morceaux manquants vont être retéléchargés.`,
       })
     } catch (e: any) {
       setNotice({type: 'error', text: e.message || `Impossible de ${action === 'delete' ? 'supprimer' : 'retélécharger'} ce torrent.`})
@@ -3272,9 +3279,21 @@ function Torrents() {
             )}
           </>
         ) : (
-          <TorrentJobs jobs={jobs.filter((j) => (tab === 'done' ? Number(j.progress) >= 0.999999 : Number(j.progress) < 0.999999))} done={tab === 'done'} busy={torrentAction} onDelete={(job) => manageTorrent(job, 'delete')} onRedownload={(job) => manageTorrent(job, 'redownload')} />
+          <TorrentJobs jobs={jobs.filter((j) => (tab === 'done' ? Number(j.progress) >= 0.999999 : Number(j.progress) < 0.999999))} done={tab === 'done'} busy={torrentAction} onDelete={(job) => {setDeleteFiles(false);setRemoving(job)}} onPauseChange={(job,paused)=>manageTorrent(job,paused?'pause':'resume')} onRedownload={(job) => manageTorrent(job, 'redownload')} />
         )}
       </div>
+      {removing && <div className="tv-overlay media-context-overlay" data-tv-modal role="dialog" aria-modal="true" aria-labelledby="remove-torrent-title">
+        <article className="media-context-dialog">
+          <h2 id="remove-torrent-title">Supprimer « {removing.name} » ?</h2>
+          <p>Le torrent sera retiré de qBittorrent.</p>
+          {removing.progress < 0.999999 && <label><input data-focus type="checkbox" checked={deleteFiles} disabled={Boolean(torrentAction)} onChange={e=>setDeleteFiles(e.target.checked)} onKeyDown={e=>{if(e.key==='Enter'){e.preventDefault();setDeleteFiles(value=>!value)}}}/> Effacer aussi les fichiers du torrent sur le disque</label>}
+          <p>{deleteFiles ? 'Les fichiers téléchargés, même partiellement, seront définitivement effacés.' : 'Les fichiers déjà téléchargés seront conservés.'}</p>
+          <div className="media-context-actions">
+            <button autoFocus data-focus data-modal-close disabled={Boolean(torrentAction)} onClick={()=>setRemoving(null)}>Annuler</button>
+            <button data-focus className="danger" disabled={Boolean(torrentAction)} onClick={()=>manageTorrent(removing,'delete')}>Confirmer la suppression</button>
+          </div>
+        </article>
+      </div>}
       {notice && (
         <div className={`torrent-toast ${notice.type}`} role="status" aria-live="polite">
           {notice.type === 'success' ? <Check /> : <Info />}
@@ -3297,7 +3316,8 @@ function Torrents() {
     </section>
   )
 }
-function TorrentJobs({jobs, done, busy, onDelete, onRedownload}: {jobs: TorrentJob[]; done: boolean; busy: string; onDelete: (job: TorrentJob) => void; onRedownload: (job: TorrentJob) => void}) {
+function TorrentJobs({jobs, done, busy, onDelete, onPauseChange, onRedownload}: {jobs: TorrentJob[]; done: boolean; busy: string; onDelete: (job: TorrentJob) => void; onPauseChange:(job:TorrentJob,paused:boolean)=>void; onRedownload: (job: TorrentJob) => void}) {
+  const isPaused=(job:TorrentJob)=>['pausedDL','stoppedDL','pausedUP','stoppedUP'].includes(job.state)
   const leechers=(job:TorrentJob)=>Number(job.num_leechs)||0
   return (
     <>
@@ -3305,11 +3325,11 @@ function TorrentJobs({jobs, done, busy, onDelete, onRedownload}: {jobs: TorrentJ
       <h1>{done ? 'Terminés & en partage' : 'Téléchargements en cours'}</h1>
       {jobs.length ? (
         jobs.map((j) => (
-          <div className={`job ${done ? 'done' : ''} ${done && !j.localAvailable ? 'missing' : ''}`} data-focus={!done || undefined} tabIndex={!done ? -1 : undefined} key={j.hash}>
+          <div className={`job ${done ? 'done' : ''} ${done && !j.localAvailable ? 'missing' : ''}`} key={j.hash}>
             <div>
               <b>{j.name}</b>
               <small>
-                {done ? `${leechers(j)} leecher${leechers(j)>1?'s':''}` : `${j.num_seeds} seed · ${j.eta < 8640000 ? `${Math.ceil(j.eta / 60)} min` : '—'}`}
+                {done ? `${leechers(j)} leecher${leechers(j)>1?'s':''}` : isPaused(j) ? 'En pause' : `${j.num_seeds} seed · ${j.eta < 8640000 ? `${Math.ceil(j.eta / 60)} min` : '—'}`}
               </small>
               {done && (j.localAvailable ? <span className="local-file-status available"><Check /> Fichier local disponible</span> : <span className="local-file-status warning"><TriangleAlert /> Fichier local introuvable</span>)}
             </div>
@@ -3317,16 +3337,18 @@ function TorrentJobs({jobs, done, busy, onDelete, onRedownload}: {jobs: TorrentJ
               <i style={{width: `${j.progress * 100}%`}} />
             </div>
             <strong>{Math.round(j.progress * 100)} %</strong>
-            {done ? (
-              <div className="job-actions">
+            <div className="job-actions">
+                {done ? (
                 <button data-focus disabled={Boolean(busy)} onClick={() => onRedownload(j)}>
                   {busy === `redownload:${j.hash}` ? <LoaderCircle className="spin" /> : <RefreshCw />} Retélécharger
-                </button>
+                </button>) : <button data-focus disabled={Boolean(busy)} onClick={()=>onPauseChange(j,!isPaused(j))}>
+                  {isPaused(j) ? <Play/> : <Pause/>} {isPaused(j) ? 'Reprendre' : 'Mettre en pause'}
+                </button>}
                 <button data-focus disabled={Boolean(busy)} className="danger" onClick={() => onDelete(j)}>
                   {busy === `delete:${j.hash}` ? <LoaderCircle className="spin" /> : <Trash2 />} Supprimer
                 </button>
               </div>
-            ) : <span><Download /></span>}
+
           </div>
         ))
       ) : (

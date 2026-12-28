@@ -225,22 +225,24 @@ export async function relocateOverflow(items:any[]) {
       if (free >= Math.max(1,remaining)) { free -= remaining; continue }
       const directory = await internalDownloadDirectory()
       await relocateTorrent(job.hash,directory)
-      if (job.state === 'error') await resumeTorrent(job.hash)
+      if (job.state === 'error') await setTorrentPaused(job.hash,false)
     }
   }
 }
 
-async function resumeTorrent(hash:string) {
+export async function setTorrentPaused(hash:string,paused:boolean) {
   const init = {method:'POST',body:new URLSearchParams({hashes:hash})}
-  try {await qbit('/api/v2/torrents/start',init)}
+  try {await qbit('/api/v2/torrents/'+(paused?'stop':'start'),init)}
   catch (error) {
-    if (!String(error).includes('404')) throw error
-    await qbit('/api/v2/torrents/resume',init)
+    if (!(error instanceof Error && error.message.endsWith('HTTP 404.'))) throw error
+    await qbit('/api/v2/torrents/'+(paused?'pause':'resume'),init)
   }
+  invalidateTorrentCache()
+  return {ok:true}
 }
 
-export async function deleteTorrent(hash:string){
-  const body=new URLSearchParams({hashes:hash,deleteFiles:'false'})
+export async function deleteTorrent(hash:string,deleteFiles=false){
+  const body=new URLSearchParams({hashes:hash,deleteFiles:String(deleteFiles)})
   await qbit('/api/v2/torrents/delete',{method:'POST',body})
   invalidateTorrentCache()
   return{ok:true}

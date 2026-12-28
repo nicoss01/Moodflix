@@ -2,7 +2,21 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import {applyBandwidthLimits} from './torrents.js'
+import {applyBandwidthLimits,deleteTorrent,setTorrentPaused} from './torrents.js'
+
+describe('gestion des téléchargements',()=>{
+  it.each([[true,'stop','pause'],[false,'start','resume']] as const)('commande de pause=%s',async(paused,current,legacy)=>{
+    const fetch=vi.spyOn(globalThis,'fetch').mockResolvedValueOnce(new Response(null,{status:404})).mockResolvedValueOnce(new Response())
+    await setTorrentPaused('abc',paused)
+    expect(fetch.mock.calls.map(([url])=>String(url).split('/').pop())).toEqual([current,legacy])
+    for (const [,init] of fetch.mock.calls) expect(String(init?.body)).toBe('hashes=abc')
+  })
+  it.each([true,false])('transmet le choix de suppression des fichiers (%s)',async remove=>{
+    const fetch=vi.spyOn(globalThis,'fetch').mockResolvedValue(new Response())
+    await deleteTorrent('abc',remove)
+    expect(String(fetch.mock.calls[0][1]?.body)).toBe('hashes=abc&deleteFiles='+remove)
+  })
+})
 import { assertQbitAddResponse, buildQbitHeaders, buildTorznabUrl, extractTorrentLink, resolveQbitBase, testQbit, torrentContentExists, uploadTorrentFile } from './torrents.js'
 
 afterEach(()=>vi.restoreAllMocks())
