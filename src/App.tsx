@@ -1,5 +1,6 @@
 import {trackCardPosition} from './card-position'
 import {BandwidthPanel} from './BandwidthPanel'
+import type {LibraryProgress} from '../shared/library-progress'
 import {StoragePanel} from './StoragePanel'
 import {MAX_TORRENT_BYTES} from '../shared/torrent-file'
 import {startTransition, useCallback, useEffect, useMemo, useRef, useState} from 'react'
@@ -223,6 +224,23 @@ function useRemoteNavigation() {
   }, [location.key, navigate])
 }
 
+function LibraryProgressNotice() {
+  const [progress,setProgress] = useState<LibraryProgress|null>(null)
+  useEffect(()=>{
+    const events = new EventSource('/api/library/progress/events')
+    events.onmessage = event=>setProgress(JSON.parse(event.data))
+    events.onerror = ()=>setProgress(null)
+    return ()=>events.close()
+  },[])
+  if (!progress) return null
+  return <aside className="library-progress-notice" role="status">
+    <strong>{progress.title}</strong>
+    <span>{progress.detail}</span>
+    {progress.total>0 && <span>{progress.current} / {progress.total} fichiers traités</span>}
+    <progress aria-label={progress.title} value={progress.total ? progress.current : undefined} max={progress.total || 1}/>
+  </aside>
+}
+
 function App() {
   useRemoteNavigation()
   const {pathname} = useLocation()
@@ -315,6 +333,7 @@ function App() {
         <Route path="/watch/:id" element={<Player key={pathname} profile={profile} />} />
         <Route path="*" element={<Navigate to="/" replace />} />
       </Routes>
+      <LibraryProgressNotice/>
       <ScreenSaverController />
     </>
   )
@@ -1982,6 +2001,8 @@ function CatalogDetailPage({profile}: {profile: Profile | null}) {
 function FileDetails({item}: {item:Media}) {
   const nav = useNavigate()
   const [moving,setMoving] = useState(false)
+  const [confirming,setConfirming] = useState(false)
+  const destination = item.kind === 'movie' ? 'Séries' : 'Films'
   const [moveError,setMoveError] = useState('')
   const reclassify = async () => {
     setMoving(true)
@@ -2011,7 +2032,11 @@ function FileDetails({item}: {item:Media}) {
   }
   return <div className="file-details">
     {item.path && <><span className="file-name"><b>Nom du fichier</b> {item.path.split(/[\\/]/).pop()}</span>
-      <button data-focus disabled={moving} onClick={reclassify}>Déplacer vers {item.kind === 'movie' ? 'Séries' : 'Films'}</button></>}
+      {confirming ? <div role="group" aria-label="Confirmer le classement">
+        <p>Déplacer « {item.title} » vers {destination} ?</p>
+        <button data-focus autoFocus disabled={moving} onClick={()=>setConfirming(false)}>Annuler</button>
+        <button data-focus disabled={moving} onClick={reclassify}>{moving ? 'Déplacement…' : 'Confirmer le déplacement'}</button>
+      </div> : <button data-focus onClick={()=>setConfirming(true)}>Déplacer vers {destination}</button>}</>}
     {moveError && <span role="alert">{moveError}</span>}
     {duration > 0 && <span><b>Durée</b> {length}</span>}
     {video && <span><b>Vidéo</b> {[video.width && video.height && `${video.width} × ${video.height}`, video.codec?.toUpperCase()].filter(Boolean).join(' · ')}</span>}

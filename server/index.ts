@@ -1,3 +1,4 @@
+import {libraryProgress,libraryEvents} from './library-progress.js'
 import express from 'express'
 import cors from 'cors'
 import fs from 'node:fs'
@@ -64,6 +65,26 @@ app.get('/api/remote/events', (req, res) => {
   remoteEvents.on('key', send)
   const heartbeat = setInterval(() => res.write(': ping\n\n'), 20000)
   req.on('close', () => { clearInterval(heartbeat); remoteEvents.off('key', send) })
+})
+app.get('/api/library/progress/events', (req,res)=>{
+  res.set({'Content-Type':'text/event-stream','Cache-Control':'no-cache',Connection:'keep-alive'})
+  res.flushHeaders()
+  const pending = db.prepare('SELECT count(*) AS count FROM media_moves WHERE torrent_hash IS NOT NULL')
+  let previous = ''
+  const send = () => {
+    const count = libraryProgress ? 0 : (pending.get() as {count:number}).count
+    const state = libraryProgress || (count ? {title:'Optimisation du stockage',detail:count+' fichier(s) en attente de transfert par qBittorrent',current:0,total:0} : null)
+    const payload = JSON.stringify(state)
+    if (previous !== payload) {
+      res.write('data: '+payload+'\n\n')
+      previous = payload
+    }
+  }
+  send()
+  libraryEvents.on('change',send)
+  const timer = setInterval(send,1000)
+  const heartbeat = setInterval(()=>res.write(': ping\n\n'),20000)
+  req.on('close',()=>{libraryEvents.off('change',send);clearInterval(timer);clearInterval(heartbeat)})
 })
 app.get('/api/profiles', (_req, res) => res.json(db.prepare('SELECT * FROM profiles ORDER BY id').all()))
 app.post('/api/profiles', (req, res) => {

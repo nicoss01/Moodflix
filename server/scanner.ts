@@ -1,3 +1,4 @@
+import {reportLibraryProgress,endLibraryProgress} from './library-progress.js'
 import fs from 'node:fs'
 import path from 'node:path'
 import { execFile } from 'node:child_process'
@@ -116,10 +117,15 @@ async function scanDirectories(directories:string[],onProgress?:(progress:ScanPr
     scanRunning=true
   }
   try{
+    const report = (progress:ScanProgress) => {
+      const detail = progress.phase==='discovering' ? 'Recherche des fichiers · '+progress.found+' trouvé(s)' : 'Analyse des fichiers'
+      reportLibraryProgress('Analyse de la médiathèque',detail,progress.current,progress.total)
+      onProgress?.(progress)
+    }
     let discovered=0
-    onProgress?.({phase:'discovering',current:0,total:0,percent:0,found:0,enriched:0})
+    report({phase:'discovering',current:0,total:0,percent:0,found:0,enriched:0})
     const files:string[]=[], unreadable:string[]=[]
-    for(const directory of directories)await walk(directory,files,count=>{discovered=count;onProgress?.({phase:'discovering',current:count,total:0,percent:0,found:count,enriched:0})},unreadable,background)
+    for(const directory of directories)await walk(directory,files,count=>{discovered=count;report({phase:'discovering',current:count,total:0,percent:0,found:count,enriched:0})},unreadable,background)
     const upsert=db.prepare(`INSERT INTO media(path,title,kind,series_title,season,episode,year,duration,genres,overview,available,file_size,file_mtime)
       VALUES(@path,@title,@kind,@seriesTitle,@season,@episode,@year,@duration,'[]','',1,@fileSize,@fileMtime)
       ON CONFLICT(path) DO UPDATE SET available=1,disk_offline=0,title=CASE WHEN media.overview='' THEN excluded.title ELSE media.title END,kind=COALESCE(media.kind_override,excluded.kind),series_title=CASE WHEN media.kind_override IS NULL THEN COALESCE(media.series_title,excluded.series_title) ELSE media.series_title END,season=CASE WHEN media.kind_override IS NULL THEN excluded.season ELSE media.season END,episode=CASE WHEN media.kind_override IS NULL THEN excluded.episode ELSE media.episode END,year=COALESCE(excluded.year,media.year),duration=excluded.duration,file_size=excluded.file_size,file_mtime=excluded.file_mtime`)
@@ -157,7 +163,7 @@ async function scanDirectories(directories:string[],onProgress?:(progress:ScanPr
         }
       }finally{
         current++
-        onProgress?.({phase:'scanning',current,total:files.length,percent:files.length?Math.round(current/files.length*100):100,found,enriched,latest})
+        report({phase:'scanning',current,total:files.length,percent:files.length?Math.round(current/files.length*100):100,found,enriched,latest})
       }
     }
     // Ne retire les anciens médias qu'après une analyse complète. La bibliothèque
@@ -173,9 +179,9 @@ async function scanDirectories(directories:string[],onProgress?:(progress:ScanPr
     }
     reconcileAvailability(directories,files,unreadable)
     const result={directories,found,enriched}
-    onProgress?.({phase:'complete',current:files.length,total:files.length,percent:100,found,enriched})
+    report({phase:'complete',current:files.length,total:files.length,percent:100,found,enriched})
     return result
-  }finally{if(!lockAcquired)scanRunning=false}
+  }finally{if(!lockAcquired){scanRunning=false;endLibraryProgress()}}
 }
 
 export async function withLibraryFiles<T>(work:()=>Promise<T>) {
@@ -214,12 +220,13 @@ export async function scanDrive(device:string,onProgress?:(progress:ScanProgress
   if(scanRunning)throw new Error('Une analyse de la médiathèque est déjà en cours.')
   scanRunning=true
   try{
+    reportLibraryProgress('Analyse du disque','Montage du disque…')
     const drive=await ensureDriveMounted(device)
     const downloadDirectory=getSetting('DOWNLOAD_DIR','/srv/media/downloads').trim()
     const directories=uniqueScanDirectories([drive.mountpoint,downloadDirectory])
     const result=await scanDirectories(directories,onProgress,true)
     return{...result,drive}
-  }finally{scanRunning=false}
+  }finally{scanRunning=false;endLibraryProgress()}
 }
 
 // Remember mountpoints across restarts so an unplugged disk keeps its catalogue.

@@ -1,3 +1,4 @@
+import {reportLibraryProgress,endLibraryProgress} from './library-progress.js'
 import fs from 'node:fs/promises'
 import {constants} from 'node:fs'
 import path from 'node:path'
@@ -135,6 +136,12 @@ async function transferLocal(row:FileRow,size:number,base:string) {
 
 export async function optimizeStorage() {
   return withLibraryFiles(async()=>{
+    reportLibraryProgress('Optimisation du stockage','Recherche des disques et des médias…')
+    try {return await moveLocalMedia()} finally {endLibraryProgress()}
+  })
+}
+
+async function moveLocalMedia() {
     const disks = await externalTargets(true)
     if (!disks.length) throw new Error('Branchez un disque externe accessible pour optimiser le stockage.')
     const rows = db.prepare('SELECT id,path FROM media WHERE available=1 AND path IS NOT NULL ORDER BY file_size DESC').all() as FileRow[]
@@ -155,6 +162,7 @@ export async function optimizeStorage() {
       const job = jobs.find(t=>t.hash===previous?.torrent_hash || ownsFile(t,row.path))
       const root = job && torrentPath(job)
       const group = job && ownsFile(job,row.path) ? local.filter(file=>ownsFile(job,file.path)) : [row]
+      reportLibraryProgress('Optimisation du stockage',path.basename(row.path),handled.size,local.length)
       group.forEach(file=>handled.add(file.id))
       try {
         if (previous && !previous.torrent_hash) await rollbackLocalCopy(previous)
@@ -201,5 +209,4 @@ export async function optimizeStorage() {
       }
     }
     return {moved,pending,skipped,errors}
-  })
 }
