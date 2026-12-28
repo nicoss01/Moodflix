@@ -3,6 +3,8 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { getSetting } from './db.js'
 
+import {containsPath,downloadDirectory,externalTargets,internalDownloadDirectory,targetSpace} from './storage.js'
+
 let qbitCookie = ''
 let qbitCookieBase = ''
 let torrentCache:any[]=[]
@@ -153,9 +155,10 @@ async function fillTorrentForm(form:FormData,url:string){
   form.set('torrents',new Blob([bytes],{type:'application/x-bittorrent'}),'moodflix.torrent')
 }
 
-async function submitTorrentForm(form:FormData) {
+async function submitTorrentForm(form:FormData, bytes=0) {
   form.set('category', 'moodflix')
-  form.set('savepath', getSetting('DOWNLOAD_DIR', '/srv/media/downloads'))
+  form.set('savepath', await downloadDirectory(bytes))
+  form.set('autoTMM','false')
   const response=await qbit('/api/v2/torrents/add', { method: 'POST', body: form })
   assertQbitAddResponse(await response.text())
   invalidateTorrentCache()
@@ -171,13 +174,13 @@ export async function uploadTorrentFile(bytes:Buffer) {
   return {ok:true}
 }
 
-export async function addTorrent(url: string) {
+export async function addTorrent(url: string, bytes=0) {
   const before=await listTorrents(true) as QbitTorrent[]
   const previousHashes=new Set(before.map(item=>String(item.hash).toLowerCase()))
   const expectedHash=magnetInfoHash(url)
   const form = new FormData()
   await fillTorrentForm(form,url)
-  await submitTorrentForm(form)
+  await submitTorrentForm(form,bytes)
 
   // L'ajout d'une URL .torrent peut demander quelques secondes à qBittorrent.
   // Ne confirmer à l'interface qu'après l'avoir réellement retrouvé dans la liste.
@@ -192,6 +195,48 @@ export async function addTorrent(url: string) {
   const duplicate=expectedHash&&before.find(item=>String(item.hash).toLowerCase()===expectedHash)
   if(duplicate)return{ok:true,torrent:duplicate,duplicate:true}
   throw new Error('qBittorrent a accepté la demande, mais le torrent n’apparaît pas dans sa liste. Vérifiez le journal qBittorrent et le lien de téléchargement fourni par le moteur.')
+}
+
+export function torrentPath(item:{content_path?:string;save_path?:string;name?:string}) {
+  return item.content_path || (item.save_path && item.name ? path.join(item.save_path,item.name) : '')
+}
+
+export async function torrentFiles(hash:string,savePath:string) {
+  const response = await qbit('/api/v2/torrents/files?'+new URLSearchParams({hash}))
+  const files = await response.json() as {name:string}[]
+  return new Set(files.map(file=>path.resolve(savePath,file.name)).filter(file=>containsPath(savePath,file)))
+}
+
+export async function relocateTorrent(hash:string,directory:string) {
+  await qbit('/api/v2/torrents/setLocation',{method:'POST',body:new URLSearchParams({hashes:hash,location:directory})})
+  invalidateTorrentCache()
+}
+
+// Magnets and uploaded torrents may acquire their real size only after submission.
+export async function relocateOverflow(items:any[]) {
+  const active = items.filter(t=>t.category==='moodflix' && t.progress<1 && t.save_path && t.state!=='moving')
+  if (!active.length) return
+  for (const disk of await externalTargets(false)) {
+    const jobs = active.filter(t=>containsPath(disk.directory,t.save_path))
+    if (!jobs.length) continue
+    let free = await targetSpace(disk)
+    for (const job of jobs) {
+      const remaining = Math.max(0,Number(job.amount_left)||0)
+      if (free >= Math.max(1,remaining)) { free -= remaining; continue }
+      const directory = await internalDownloadDirectory()
+      await relocateTorrent(job.hash,directory)
+      if (job.state === 'error') await resumeTorrent(job.hash)
+    }
+  }
+}
+
+async function resumeTorrent(hash:string) {
+  const init = {method:'POST',body:new URLSearchParams({hashes:hash})}
+  try {await qbit('/api/v2/torrents/start',init)}
+  catch (error) {
+    if (!String(error).includes('404')) throw error
+    await qbit('/api/v2/torrents/resume',init)
+  }
 }
 
 export async function deleteTorrent(hash:string){

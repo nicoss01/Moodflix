@@ -1,6 +1,69 @@
-import {statfs} from 'node:fs/promises'
+import {access, constants, lstat, mkdir, stat, statfs} from 'node:fs/promises'
 import path from 'node:path'
-import {detectDrives} from './scanner.js'
+import {detectDrives,ensureDriveMounted} from './scanner.js'
+
+import {db,getSetting} from './db.js'
+
+export function containsPath(root:string, file:string) {
+  const relative = path.relative(root,file)
+  return relative === '' || (!path.isAbsolute(relative) && relative !== '..' && !relative.startsWith('..' + path.sep))
+}
+
+export type ExternalTarget = {directory:string; mountpoint:string; device:number}
+export async function externalTargets(mount:boolean):Promise<ExternalTarget[]> {
+  const targets:ExternalTarget[] = []
+  const system = await stat(path.parse(process.cwd()).root)
+  const drives = await detectDrives().catch(()=>[])
+  for (let drive of drives) {
+    try {
+      if (!drive.mountpoint && mount) drive = await ensureDriveMounted(drive.device)
+      if (!drive.mountpoint || !path.isAbsolute(drive.mountpoint)) continue
+      const device = (await stat(drive.mountpoint)).dev
+      if (device === system.dev) continue
+      targets.push({directory:path.join(drive.mountpoint,'Moodflix'),mountpoint:drive.mountpoint,device})
+    } catch { /* Try the next disk if a drive disappears or mounting fails. */ }
+  }
+  return targets
+}
+
+export async function targetSpace(target:ExternalTarget) {
+  if ((await stat(target.mountpoint)).dev !== target.device) return 0
+  const info = await statfs(target.mountpoint)
+  return info.bavail * info.bsize
+}
+
+export async function writableTarget(target:ExternalTarget, bytes:number) {
+  try {
+    if (await targetSpace(target) < Math.max(1,bytes)) return false
+    // Do not recreate an unplugged mountpoint or follow a Moodflix symlink.
+    await mkdir(target.directory).catch(error=>{if(error.code!=='EEXIST')throw error})
+    const info = await lstat(target.directory)
+    if (!info.isDirectory() || info.dev !== target.device) return false
+    await access(target.directory,constants.W_OK)
+    return true
+  } catch {return false}
+}
+
+export async function internalDownloadDirectory() {
+  const configured = path.resolve(getSetting('DOWNLOAD_DIR','/srv/media/downloads').trim() || '/srv/media/downloads')
+  // A configured USB path can itself be the full (or unplugged) volume.
+  const mounts = db.prepare('SELECT mountpoint FROM usb_mounts').all() as {mountpoint:string}[]
+  if (mounts.some(row=>containsPath(row.mountpoint,configured))) {
+    const standard='/srv/media/downloads'
+    return mounts.some(row=>containsPath(row.mountpoint,standard))
+      ? path.resolve(process.env.MOODFLIX_DATA || './data','downloads') : standard
+  }
+  return configured
+}
+
+export async function downloadDirectory(bytes:number) {
+  const targets = await externalTargets(true)
+  for (const target of targets) {
+    db.prepare('INSERT OR IGNORE INTO usb_mounts(mountpoint) VALUES(?)').run(target.mountpoint)
+    if (await writableTarget(target,bytes)) return target.directory
+  }
+  return internalDownloadDirectory()
+}
 
 async function volume(name:string, mountpoint:string, capacity:number, system=false) {
   const base = {name, mountpoint, system, total:capacity, free:null as number|null}

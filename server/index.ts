@@ -23,6 +23,8 @@ import { findEpisodeNeighbors, type EpisodeLink } from './episodes.js'
 import { forceEnrichMedia, forceEnrichSeries } from './enrichment.js'
 import { inspectFile, mediaTracks, subtitlesVtt } from './media-tracks.js'
 import {readRelease} from '../scripts/release-runtime.mjs'
+import {finishPendingMoves} from './media-moves.js'
+import {changeMediaKind,removeLibraryFiles,optimizeStorage} from './library-files.js'
 import { storageReport } from './storage.js'
 import {MAX_TORRENT_BYTES,TORRENT_MIME} from '../shared/torrent-file.js'
 import { streamArguments } from './video-stream.js'
@@ -127,9 +129,9 @@ app.get('/api/series', (req, res) => {
   res.json([...groups.values()].map(group=>({...group,genres:[...group.genres],seasons:[...group.seasons].sort((a,b)=>a-b),episodes:group.episodes.sort((a:any,b:any)=>(a.season||1)-(b.season||1)||(a.episode||0)-(b.episode||0))})))
 })
 app.put('/api/series/visibility',(req,res,next)=>{try{const {title,hidden}=z.object({title:z.string().trim().min(1),hidden:z.boolean()}).parse(req.body);const result=db.prepare(`UPDATE media SET hidden=? WHERE kind='series' AND path IS NOT NULL AND COALESCE(series_title,title)=? COLLATE NOCASE`).run(Number(hidden),title);if(!result.changes)return res.status(404).json({error:'Série locale introuvable'});res.json({ok:true,hidden,count:result.changes})}catch(error){next(error)}})
-app.delete('/api/series/files',async(req,res,next)=>{try{const {title}=z.object({title:z.string().trim().min(1),confirm:z.literal(true)}).parse(req.body);const items=db.prepare(`SELECT id,path FROM media WHERE kind='series' AND path IS NOT NULL AND COALESCE(series_title,title)=? COLLATE NOCASE`).all(title) as {id:number;path:string}[];if(!items.length)return res.status(404).json({error:'Série locale introuvable'});for(const item of items){if(fs.existsSync(item.path))await fs.promises.unlink(item.path);db.transaction(()=>{db.prepare('DELETE FROM ratings WHERE media_id=?').run(item.id);db.prepare('DELETE FROM progress WHERE media_id=?').run(item.id);db.prepare('DELETE FROM media WHERE id=?').run(item.id)})()}res.json({ok:true,count:items.length})}catch(error){next(error)}})
+app.delete('/api/series/files',async(req,res,next)=>{try{const {title}=z.object({title:z.string().trim().min(1),confirm:z.literal(true)}).parse(req.body);const items=db.prepare(`SELECT id,path FROM media WHERE kind='series' AND path IS NOT NULL AND COALESCE(series_title,title)=? COLLATE NOCASE`).all(title) as {id:number;path:string}[];if(!items.length)return res.status(404).json({error:'Série locale introuvable'});await removeLibraryFiles(items);res.json({ok:true,count:items.length})}catch(error){next(error)}})
 app.put('/api/series/season/visibility',(req,res,next)=>{try{const {title,season,hidden}=z.object({title:z.string().trim().min(1),season:z.number().int().positive(),hidden:z.boolean()}).parse(req.body);const result=db.prepare(`UPDATE media SET hidden=? WHERE kind='series' AND path IS NOT NULL AND COALESCE(series_title,title)=? COLLATE NOCASE AND COALESCE(season,1)=?`).run(Number(hidden),title,season);if(!result.changes)return res.status(404).json({error:'Saison locale introuvable'});res.json({ok:true,hidden,count:result.changes})}catch(error){next(error)}})
-app.delete('/api/series/season/files',async(req,res,next)=>{try{const {title,season}=z.object({title:z.string().trim().min(1),season:z.number().int().positive(),confirm:z.literal(true)}).parse(req.body);const items=db.prepare(`SELECT id,path FROM media WHERE kind='series' AND path IS NOT NULL AND COALESCE(series_title,title)=? COLLATE NOCASE AND COALESCE(season,1)=?`).all(title,season) as {id:number;path:string}[];if(!items.length)return res.status(404).json({error:'Saison locale introuvable'});for(const item of items){if(fs.existsSync(item.path))await fs.promises.unlink(item.path);db.transaction(()=>{db.prepare('DELETE FROM ratings WHERE media_id=?').run(item.id);db.prepare('DELETE FROM progress WHERE media_id=?').run(item.id);db.prepare('DELETE FROM media WHERE id=?').run(item.id)})()}res.json({ok:true,count:items.length})}catch(error){next(error)}})
+app.delete('/api/series/season/files',async(req,res,next)=>{try{const {title,season}=z.object({title:z.string().trim().min(1),season:z.number().int().positive(),confirm:z.literal(true)}).parse(req.body);const items=db.prepare(`SELECT id,path FROM media WHERE kind='series' AND path IS NOT NULL AND COALESCE(series_title,title)=? COLLATE NOCASE AND COALESCE(season,1)=?`).all(title,season) as {id:number;path:string}[];if(!items.length)return res.status(404).json({error:'Saison locale introuvable'});await removeLibraryFiles(items);res.json({ok:true,count:items.length})}catch(error){next(error)}})
 app.get('/api/media/:id', (req, res) => {
   const row = db.prepare('SELECT * FROM media WHERE id=?').get(req.params.id)
   if (!row) return res.status(404).json({ error: 'Média introuvable' })
@@ -138,7 +140,13 @@ app.get('/api/media/:id', (req, res) => {
 app.post('/api/media/:id/enrich',async(req,res,next)=>{try{const id=z.coerce.number().int().positive().parse(req.params.id);res.json(await forceEnrichMedia(id))}catch(error){next(error)}})
 app.post('/api/series/enrich',async(req,res,next)=>{try{const {title}=z.object({title:z.string().trim().min(1)}).parse(req.body);res.json(await forceEnrichSeries(title))}catch(error){next(error)}})
 app.put('/api/media/:id/visibility',(req,res,next)=>{try{const {hidden}=z.object({hidden:z.boolean()}).parse(req.body);const result=db.prepare('UPDATE media SET hidden=? WHERE id=? AND path IS NOT NULL').run(Number(hidden),req.params.id);if(!result.changes)return res.status(404).json({error:'Média local introuvable'});res.json({ok:true,hidden})}catch(error){next(error)}})
-app.delete('/api/media/:id/file',async(req,res,next)=>{try{z.object({confirm:z.literal(true)}).parse(req.body);const item=db.prepare('SELECT id,path FROM media WHERE id=? AND path IS NOT NULL').get(req.params.id) as {id:number;path:string}|undefined;if(!item)return res.status(404).json({error:'Média local introuvable'});if(fs.existsSync(item.path))await fs.promises.unlink(item.path);db.transaction(()=>{db.prepare('DELETE FROM ratings WHERE media_id=?').run(item.id);db.prepare('DELETE FROM progress WHERE media_id=?').run(item.id);db.prepare('DELETE FROM media WHERE id=?').run(item.id)})();res.json({ok:true})}catch(error){next(error)}})
+app.delete('/api/media/:id/file',async(req,res,next)=>{try{z.object({confirm:z.literal(true)}).parse(req.body);const item=db.prepare('SELECT id,path FROM media WHERE id=? AND path IS NOT NULL').get(req.params.id) as {id:number;path:string}|undefined;if(!item)return res.status(404).json({error:'Média local introuvable'});await removeLibraryFiles([item]);res.json({ok:true})}catch(error){next(error)}})
+app.put('/api/media/:id/kind',(req,res)=>{
+  const {kind} = z.object({kind:z.enum(['movie','series'])}).parse(req.body)
+  const item = changeMediaKind(z.coerce.number().int().positive().parse(req.params.id),kind)
+  if (!item) return res.status(404).json({error:'Média local introuvable'})
+  res.json(parseMedia(item))
+})
 app.get('/api/media/:id/neighbors',(req,res)=>{
   const current=db.prepare('SELECT id,kind,COALESCE(series_title,title) AS series_title FROM media WHERE id=? AND available=1').get(req.params.id) as {id:number;kind:string;series_title:string}|undefined
   if(!current||current.kind!=='series')return res.json({previous:null,next:null})
@@ -185,6 +193,10 @@ function streamMediaFile(_req:express.Request,res:express.Response,file:string) 
 }
 
 app.get('/api/system/storage', async (_req, res) => res.json(await storageReport()))
+app.post('/api/system/storage/optimize',async(req,res)=>{
+  z.object({confirm:z.literal(true)}).parse(req.body)
+  res.json(await optimizeStorage())
+})
 app.get('/api/media/:id/tracks', async (req, res) => {
   const row = db.prepare('SELECT path FROM media WHERE id=?').get(req.params.id) as {path:string} | undefined
   if (!row?.path || !fs.existsSync(row.path)) return res.status(404).json({error:'Fichier indisponible. Vérifiez que le disque est connecté.'})
@@ -334,7 +346,7 @@ app.get('/api/catalog/related', async (req,res,next)=>{
 
 app.get('/api/torrents', async (_req, res, next) => { try { const items=await listTorrents() as any[];res.json(items.map(item=>{const contentPath=item.content_path||item.save_path&&path.join(item.save_path,item.name)||'';return{hash:item.hash,name:item.name,progress:item.progress,state:item.state,num_seeds:item.num_seeds,num_leechs:item.num_leechs,eta:item.eta,dlspeed:item.dlspeed,upspeed:item.upspeed,contentPath,localAvailable:torrentContentExists(contentPath)}})) } catch (e) { next(e) } })
 app.get('/api/torrents/search', async (req, res, next) => { try { res.json(await searchTorznab(String(req.query.q || ''), String(req.query.kind || 'all'))) } catch (e) { next(e) } })
-app.post('/api/torrents', async (req, res, next) => { try { const { url } = z.object({ url: z.string().min(5) }).parse(req.body); res.status(201).json(await addTorrent(url)) } catch (e) { next(e) } })
+app.post('/api/torrents', async (req, res, next) => { try { const {url,size} = z.object({url:z.string().min(5),size:z.number().int().nonnegative().optional()}).parse(req.body); res.status(201).json(await addTorrent(url,size)) } catch (e) { next(e) } })
 app.post('/api/torrents/file', express.raw({type:TORRENT_MIME,limit:MAX_TORRENT_BYTES}), async (req,res) => {
   if (!req.is(TORRENT_MIME) || !Buffer.isBuffer(req.body)) return res.status(415).json({error:'Sélectionnez un fichier .torrent.'})
   res.status(201).json(await uploadTorrentFile(req.body))
@@ -444,6 +456,7 @@ const refreshLibrary = async () => {
   if (checkingDisks || isLibraryScanRunning() || isPlaybackActive()) return
   checkingDisks = true
   try {
+    finishPendingMoves()
     const drives = process.platform === 'linux' ? await detectDrives() : []
     const mounted = new Map(drives.filter(d => d.mountpoint && d.mountpoint !== '/').map(d => [d.mountpoint, d.device]))
     const signature = JSON.stringify([...mounted].sort())

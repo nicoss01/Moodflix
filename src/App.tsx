@@ -1418,7 +1418,7 @@ function MediaContextMenu({item, seriesTitle, season, initialAction, onClose, on
               {confirmation === 'delete' ? <Trash2 /> : <EyeOff />}
               <p>
                 <b>{confirmation === 'delete' ? 'Supprimer définitivement' : 'Masquer de la médiathèque'} {targetLabel} ?</b>
-                <small>{confirmation === 'delete' ? `${fileLabel} ${filesPlural ? 'seront effacés' : 'sera effacé'} du disque. Cette action est irréversible.` : `${fileLabel} ${filesPlural ? 'resteront' : 'restera'} sur le disque, mais ${targetLabel} ne sera plus visible dans MoodFlix.`}</small>
+                <small>{confirmation === 'delete' ? `${fileLabel} ${filesPlural ? 'seront effacés' : 'sera effacé'} du disque. Tout torrent associé sera retiré de qBittorrent. Cette action est irréversible.` : `${fileLabel} ${filesPlural ? 'resteront' : 'restera'} sur le disque, mais ${targetLabel} ne sera plus visible dans MoodFlix.`}</small>
               </p>
             </div>
             <div className="media-context-actions">
@@ -1980,6 +1980,18 @@ function CatalogDetailPage({profile}: {profile: Profile | null}) {
 }
 
 function FileDetails({item}: {item:Media}) {
+  const nav = useNavigate()
+  const [moving,setMoving] = useState(false)
+  const [moveError,setMoveError] = useState('')
+  const reclassify = async () => {
+    setMoving(true)
+    setMoveError('')
+    try {
+      const updated = await api.changeKind(item.id,item.kind === 'movie' ? 'series' : 'movie')
+      nav(updated.kind === 'movie' ? '/details/media/'+item.id : '/details/series?title='+encodeURIComponent(updated.series_title || updated.title),{replace:true})
+    } catch (error:any) {setMoveError(error.message)}
+    finally {setMoving(false)}
+  }
   const [info,setInfo] = useState<MediaTracks | null>(null)
   const [failed,setFailed] = useState(false)
   useEffect(() => {
@@ -1998,6 +2010,9 @@ function FileDetails({item}: {item:Media}) {
     try {return languageNames.of(track.language) || track.language} catch {return track.language}
   }
   return <div className="file-details">
+    {item.path && <><span className="file-name"><b>Nom du fichier</b> {item.path.split(/[\\/]/).pop()}</span>
+      <button data-focus disabled={moving} onClick={reclassify}>Déplacer vers {item.kind === 'movie' ? 'Séries' : 'Films'}</button></>}
+    {moveError && <span role="alert">{moveError}</span>}
     {duration > 0 && <span><b>Durée</b> {length}</span>}
     {video && <span><b>Vidéo</b> {[video.width && video.height && `${video.width} × ${video.height}`, video.codec?.toUpperCase()].filter(Boolean).join(' · ')}</span>}
     {info?.audio.map(t => <span key={t.id}><b>Audio</b> {[language(t),t.codec?.toUpperCase(),t.layout === 'stereo' ? 'stéréo' : t.layout || (t.channels && t.channels + ' canaux')].filter(Boolean).join(' · ')}</span>)}
@@ -2359,6 +2374,10 @@ function PlayerSession({profile}: {profile: Profile | null}) {
   const [streamRevision,setStreamRevision] = useState(0)
   const lastRecovery = useRef(-Infinity)
   const stalls = useRef<number[]>([])
+  const pendingSeek = useRef<number|null>(null)
+  const seekTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
+  const dragging = useRef(false)
+  useEffect(()=>()=>clearTimeout(seekTimer.current),[])
   const direct = tracks.mode === 'direct'
   const [audio,setAudio] = useState('0'), [subtitle,setSubtitle] = useState('')
   const [trackMenu,setTrackMenu] = useState(false), [trackNotice,setTrackNotice] = useState('')
@@ -2393,6 +2412,9 @@ function PlayerSession({profile}: {profile: Profile | null}) {
   }, [])
   useEffect(() => {
     let active = true
+    clearTimeout(seekTimer.current)
+    seekTimer.current = undefined
+    pendingSeek.current = null
     openedSaved.current = false
     lastSaved.current = 0
     positionRef.current = 0
@@ -2428,12 +2450,13 @@ function PlayerSession({profile}: {profile: Profile | null}) {
       setAudio(preferred('audio')?.id || '0')
       setSubtitle(preferred('subtitles')?.id || '')
       setResumeFailed(!progress && retryPosition.current === null)
-      const resume = retryPosition.current ?? (progress && !progress.completed ? Math.min(progress.position,Math.max(0,next.duration-1)) : 0)
+      const total = choices.duration || next.duration
+      const resume = retryPosition.current ?? (progress && !progress.completed ? Math.min(progress.position,Math.max(0,total-1)) : 0)
       retryPosition.current = null
       positionRef.current = resume
       setPlaybackStart(choices.mode === 'direct' ? 0 : resume)
       setTime(resume)
-      setDuration(next.duration > 0 ? next.duration : 1)
+      setDuration(total > 0 ? total : 1)
       setReady(true)
       if (next.kind === 'series') api.episodeNeighbors(id).then(value => active && setNeighbors(value)).catch(() => {})
     })().catch(error => { if (active) setLoadError(error.message || 'Impossible de charger la fiche.') })
@@ -2519,16 +2542,19 @@ function PlayerSession({profile}: {profile: Profile | null}) {
   )
   const format = (v: number) => new Date(Math.max(0, Number.isFinite(v) ? v : 0) * 1000).toISOString().slice(v >= 3600 ? 11 : 14, 19)
   const loaded = (v: HTMLVideoElement) => {
+    if (v !== video.current) return
+    if (!dragging.current && seekTimer.current === undefined) pendingSeek.current = null
     stalls.current = []
     if (direct && positionRef.current > 0) v.currentTime = positionRef.current
     v.muted = muted
     if (v.volume === 0) v.volume = 1
     setPlaybackError(false)
     const measured = Number.isFinite(v.duration) && v.duration > 0 ? v.duration : 0
-    setDuration(item?.duration || measured || duration)
+    setDuration(tracks.duration || item?.duration || measured || duration)
     if (playOnLoad.current) void v.play().catch(() => setPlaying(false))
   }
   const updateTime = (v: HTMLVideoElement) => {
+    if (v !== video.current || v.readyState < 1 || v.seeking || pendingSeek.current !== null) return
     const current = playbackStart + (Number.isFinite(v.currentTime) ? v.currentTime : 0)
     positionRef.current = current
     if (showUi) setTime(Math.floor(current))
@@ -2547,24 +2573,36 @@ function PlayerSession({profile}: {profile: Profile | null}) {
       })
     }
   }
+  const commitSeek = () => {
+    clearTimeout(seekTimer.current)
+    seekTimer.current = undefined
+    const target = pendingSeek.current
+    if (target === null) return
+    const v = video.current
+    if (direct) {
+      if (v && v.readyState >= 1) {
+        v.currentTime = target
+        pendingSeek.current = null
+      }
+    } else {
+      // The fragmented FFmpeg response is a linear stream with its own time origin.
+      setPlaybackStart(target)
+      setStreamRevision(revision=>revision+1)
+    }
+  }
   const seekTo = (position: number) => {
     const next = Math.max(0, Math.min(Math.max(0, duration - 1), position))
-    const v = video.current
-    const relative = next - playbackStart
-    const buffered = v && Array.from({length: v.buffered.length}, (_, i) => i)
-      .some(i => relative >= v.buffered.start(i) && relative < v.buffered.end(i))
-    if (direct) {
-      if (v && v.readyState >= 1) v.currentTime = next
-    } else if (v && buffered) v.currentTime = relative
-    else setPlaybackStart(next)
+    pendingSeek.current = next
     positionRef.current = next
     openedSaved.current = false
     setTime(next)
     setNextIn(null)
     setShowUi(true)
+    clearTimeout(seekTimer.current)
+    if (!dragging.current) seekTimer.current = setTimeout(commitSeek,180)
   }
   const onWaiting = (v: HTMLVideoElement) => {
-    if (tracks.mode !== 'transcode' || compact || v.paused || v.seeking || v.currentTime < 1) return
+    if (v !== video.current || pendingSeek.current !== null || tracks.mode !== 'transcode' || compact || v.paused || v.seeking || v.currentTime < 1) return
     const now = performance.now()
     stalls.current = stalls.current.filter(t => now - t < 45000)
     if (now - (stalls.current.at(-1) ?? -Infinity) < 1000) return
@@ -2584,6 +2622,7 @@ function PlayerSession({profile}: {profile: Profile | null}) {
     const timer = setInterval(() => {
       const v = video.current
       const now = performance.now()
+      if (dragging.current || seekTimer.current !== undefined) {advanced = now; return}
       if (v && tracks.mode === 'transcode' && !compact && !v.paused && now - sampleAt >= 6000) {
         const quality = v.getVideoPlaybackQuality?.()
         if (quality) {
@@ -2640,7 +2679,7 @@ function PlayerSession({profile}: {profile: Profile | null}) {
   const progress = Math.min(100, Math.max(0, (time / Math.max(1, duration)) * 100))
   return createPortal(
     <main className="player" style={mediaArt(item?.backdrop || item?.poster || 'gradient:interstellar')}>
-      {ready && !resumeFailed && item?.path && <video key={`${id}:${playbackStart}:${audio}:${attempt}:${streamRevision}:${compact}`} ref={attachVideo} onError={e => {if (video.current === e.currentTarget) {setPlaying(false); setPlaybackError(true)}}} data-src={direct ? `/api/media/${id}/raw` : `/api/media/${id}/stream?start=${playbackStart}&audio=${audio}${compact ? '&quality=compact' : ''}`} preload="auto" onWaiting={e => onWaiting(e.currentTarget)} playsInline onLoadedMetadata={(e) => loaded(e.currentTarget)} onVolumeChange={(e) => setMuted(e.currentTarget.muted || e.currentTarget.volume === 0)} onPlay={() => setPlaying(true)} onPause={() => setPlaying(false)} onTimeUpdate={(e) => updateTime(e.currentTarget)} onEnded={ended}>
+      {ready && !resumeFailed && item?.path && <video key={`${id}:${playbackStart}:${audio}:${attempt}:${streamRevision}:${compact}`} ref={attachVideo} onError={e => {if (video.current === e.currentTarget) {setPlaying(false); setPlaybackError(true)}}} data-src={direct ? `/api/media/${id}/raw` : `/api/media/${id}/stream?start=${playbackStart}&audio=${audio}${compact ? '&quality=compact' : ''}`} preload="auto" onWaiting={e => onWaiting(e.currentTarget)} playsInline onLoadedMetadata={(e) => loaded(e.currentTarget)} onVolumeChange={(e) => setMuted(e.currentTarget.muted || e.currentTarget.volume === 0)} onPlay={() => setPlaying(true)} onPause={() => setPlaying(false)} onTimeUpdate={(e) => updateTime(e.currentTarget)} onEnded={e=>{if (video.current===e.currentTarget && pendingSeek.current===null) ended()}}>
         {subtitle && <track key={subtitle} kind="subtitles" default src={'/api/media/'+id+'/subtitles?track='+encodeURIComponent(subtitle)}
           onError={() => setTrackNotice('Sous-titres indisponibles. Essayez une autre piste.')}
           onLoad={event => {
@@ -2676,7 +2715,9 @@ function PlayerSession({profile}: {profile: Profile | null}) {
               data-focus-down="#player-toggle"
               aria-label="Position de lecture"
               type="range"
-              step="10"
+              step="1"
+              onPointerDown={e=>{dragging.current=true; e.currentTarget.setPointerCapture(e.pointerId)}}
+              onLostPointerCapture={()=>{if (dragging.current) {dragging.current=false; commitSeek()}}}
               min="0"
               max={Math.max(1, duration)}
               value={Math.min(time, Math.max(1, duration))}
@@ -3082,7 +3123,7 @@ function Torrents() {
   }
   const add = async (result: TorrentResult) => {
     try {
-      const response = await api.addTorrent(result.link)
+      const response = await api.addTorrent(result.link,result.size || 0)
       setAdded((current) => new Set(current).add(result.id))
       setJobs(await api.torrents())
       setNotice({

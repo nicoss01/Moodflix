@@ -71,6 +71,10 @@ db.exec(`
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
   );
+  CREATE TABLE IF NOT EXISTS media_moves (
+    media_id INTEGER PRIMARY KEY, source TEXT NOT NULL, destination TEXT NOT NULL UNIQUE,
+    size INTEGER NOT NULL, torrent_hash TEXT, torrent_root TEXT
+  );
   CREATE TABLE IF NOT EXISTS torrent_imports (
     hash TEXT PRIMARY KEY,
     content_path TEXT NOT NULL,
@@ -82,6 +86,7 @@ for(const migration of [
   'ALTER TABLE media ADD COLUMN file_size INTEGER NOT NULL DEFAULT 0',
   'ALTER TABLE media ADD COLUMN file_mtime INTEGER NOT NULL DEFAULT 0',
   'ALTER TABLE media ADD COLUMN disk_offline INTEGER NOT NULL DEFAULT 0',
+  'ALTER TABLE media ADD COLUMN kind_override TEXT',
   'ALTER TABLE media ADD COLUMN hidden INTEGER NOT NULL DEFAULT 0'
 ]){try{db.exec(migration)}catch(error:any){if(!String(error?.message).includes('duplicate column name'))throw error}}
 

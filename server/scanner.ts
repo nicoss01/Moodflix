@@ -5,7 +5,11 @@ import { promisify } from 'node:util'
 import {inspectFile} from './media-tracks.js'
 import {isPlaybackActive} from './playback-state.js'
 import { db, getSetting } from './db.js'
-import { cacheArtwork, lookupOmdb } from './omdb.js'
+import {adoptMovedFile} from './media-moves.js'
+import {lookupFileMetadata} from './enrichment.js'
+import {parseMediaName} from './media-identity.js'
+export {parseMediaName} from './media-identity.js'
+import { cacheArtwork } from './omdb.js'
 
 const execFileAsync = promisify(execFile)
 const VIDEO_EXTENSIONS = new Set(['.mp4', '.mkv', '.avi', '.mov', '.m4v', '.webm'])
@@ -54,7 +58,8 @@ export function parseLsblk(payload:any,includeUnformatted=false):DriveInfo[]{
     }
     for(const child of node.children||[])visit(child,{transport,removable,model,size})
   }
-  for(const node of payload?.blockdevices||[])visit(node)
+  const hasRoot = (node:any):boolean => [node.mountpoint,...(node.mountpoints || [])].includes('/') || Boolean(node.children?.some(hasRoot))
+  for(const node of payload?.blockdevices||[])if(!hasRoot(node))visit(node)
   return drives.sort((a,b)=>a.name.localeCompare(b.name,'fr'))
 }
 
@@ -75,23 +80,6 @@ export async function ensureDriveMounted(device:string){
   drive=(await detectDrives()).find(item=>item.device===device)
   if(!drive?.mountpoint)throw new Error('Le disque a été monté, mais son point de montage reste introuvable.')
   return drive
-}
-
-export function parseMediaName(file:string){
-  const base=path.basename(file,path.extname(file)).replace(/[._]+/g,' ').replace(/\s+/g,' ').trim()
-  const episode=base.match(/^(.+?)(?:\s*[-–—]\s*|\s+)(?:S(?:eason|aison)?\s*(\d{1,2})\s*E(?:pisode)?\s*(\d{1,3})|(\d{1,2})\s*x\s*(\d{1,3}))(?:\b|\s|[-–—])/i)
-  const year=base.match(/\b(19\d{2}|20\d{2})\b/)
-  if(episode){const season=Number(episode[2]||episode[4]),number=Number(episode[3]||episode[5]),seriesTitle=episode[1].trim();return{title:`${seriesTitle} — S${season} E${number}`,kind:'series' as const,seriesTitle,season,episode:number,year:year?+year[1]:null}}
-
-  // Beaucoup de bibliothèques utilisent Show/Saison 01/02 - Titre.mkv : le nom
-  // de fichier ne contient alors pas S01E02, mais le dossier fournit la saison.
-  const parent=path.basename(path.dirname(file)).replace(/[._]+/g,' ').trim()
-  const seasonFolder=parent.match(/^(?:season|saison)\s*(\d{1,2})$/i)
-  const folderEpisode=base.match(/^(?:e(?:pisode)?|ep(?:isode)?)?\s*(\d{1,3})(?:\b|\s*[-–—])/i)
-    ||base.match(/(?:^|\s)(?:e(?:pisode)?|ep(?:isode)?)\s*(\d{1,3})\b/i)
-    ||base.match(/(?:^|\s[-–—]\s*)(\d{1,3})(?:\b|\s*[-–—])/i)
-  if(seasonFolder&&folderEpisode){const season=Number(seasonFolder[1]),number=Number(folderEpisode[1]),seriesTitle=path.basename(path.dirname(path.dirname(file))).replace(/[._]+/g,' ').trim();return{title:`${seriesTitle} — S${season} E${number}`,kind:'series' as const,seriesTitle,season,episode:number,year:year?+year[1]:null}}
-  return{title:base.replace(/\b(19\d{2}|20\d{2})\b.*$/,'').trim(),kind:'movie' as const,seriesTitle:null,season:null,episode:null,year:year?+year[1]:null}
 }
 
 async function probeVideo(file:string,force:boolean):Promise<number>{
@@ -134,10 +122,10 @@ async function scanDirectories(directories:string[],onProgress?:(progress:ScanPr
     for(const directory of directories)await walk(directory,files,count=>{discovered=count;onProgress?.({phase:'discovering',current:count,total:0,percent:0,found:count,enriched:0})},unreadable,background)
     const upsert=db.prepare(`INSERT INTO media(path,title,kind,series_title,season,episode,year,duration,genres,overview,available,file_size,file_mtime)
       VALUES(@path,@title,@kind,@seriesTitle,@season,@episode,@year,@duration,'[]','',1,@fileSize,@fileMtime)
-      ON CONFLICT(path) DO UPDATE SET available=1,disk_offline=0,title=CASE WHEN media.overview='' THEN excluded.title ELSE media.title END,kind=excluded.kind,series_title=COALESCE(media.series_title,excluded.series_title),season=excluded.season,episode=excluded.episode,year=COALESCE(excluded.year,media.year),duration=excluded.duration,file_size=excluded.file_size,file_mtime=excluded.file_mtime`)
-    const findMedia=db.prepare('SELECT overview,poster,duration,file_size,file_mtime,available FROM media WHERE path=?')
+      ON CONFLICT(path) DO UPDATE SET available=1,disk_offline=0,title=CASE WHEN media.overview='' THEN excluded.title ELSE media.title END,kind=COALESCE(media.kind_override,excluded.kind),series_title=CASE WHEN media.kind_override IS NULL THEN COALESCE(media.series_title,excluded.series_title) ELSE media.series_title END,season=CASE WHEN media.kind_override IS NULL THEN excluded.season ELSE media.season END,episode=CASE WHEN media.kind_override IS NULL THEN excluded.episode ELSE media.episode END,year=COALESCE(excluded.year,media.year),duration=excluded.duration,file_size=excluded.file_size,file_mtime=excluded.file_mtime`)
+    const findMedia=db.prepare('SELECT overview,poster,duration,file_size,file_mtime,available,kind_override,series_title,season,episode FROM media WHERE path=?')
     const enrichEnabled = Boolean(getSetting('OMDB_API_KEY'))
-    const enrich=db.prepare(`UPDATE media SET title=CASE WHEN overview='' THEN @title ELSE title END,series_title=COALESCE(@seriesTitle,series_title),year=COALESCE(@year,year),age_rating=@ageRating,genres=@genres,overview=CASE WHEN overview='' THEN @overview ELSE overview END,poster=CASE WHEN poster IS NULL OR poster='' THEN @poster ELSE poster END WHERE path=@path`)
+    const enrich=db.prepare(`UPDATE media SET title=CASE WHEN overview='' THEN @title ELSE title END,series_title=COALESCE(@seriesTitle,series_title),year=COALESCE(@year,year),age_rating=@ageRating,genres=@genres,overview=CASE WHEN overview='' THEN @overview ELSE overview END,poster=CASE WHEN poster IS NULL OR poster='' THEN @poster ELSE poster END WHERE path=@path AND kind=@kind`)
     const updatePoster=db.prepare('UPDATE media SET poster=? WHERE path=?')
     let enriched=0,current=0,found=0
     for(const file of files){
@@ -145,7 +133,8 @@ async function scanDirectories(directories:string[],onProgress?:(progress:ScanPr
       const identity=parseMediaName(file)
       let latest:ScanProgress['latest']
       try{
-        const existing=findMedia.get(file) as {overview:string;poster:string|null;duration:number;file_size:number;file_mtime:number;available:number}|undefined
+        if (!adoptMovedFile(file)) continue
+        const existing=findMedia.get(file) as {overview:string;poster:string|null;duration:number;file_size:number;file_mtime:number;available:number;kind_override:'series'|'movie'|null;series_title:string|null;season:number|null;episode:number|null}|undefined
         const stat=await fs.promises.stat(file)
         const unchanged=Boolean(!forceProbe&&existing&&existing.file_size===stat.size&&existing.file_mtime===Math.round(stat.mtimeMs)&&existing.duration>0)
         const mediaDuration=unchanged?existing!.duration:await probeVideo(file,forceProbe)
@@ -155,7 +144,12 @@ async function scanDirectories(directories:string[],onProgress?:(progress:ScanPr
         const lastAttempt=metadataAttempts.get(file)||0
         if(enrichEnabled&&(!existing?.overview||!existing?.poster)&&Date.now()-lastAttempt>=METADATA_RETRY_MS){
           metadataAttempts.set(file,Date.now())
-          try{const metadata=await lookupOmdb(identity);if(metadata){enrich.run({path:file,...metadata,genres:JSON.stringify(metadata.genres)});enriched++}}catch{}
+          const selected = existing?.kind_override ? {...identity,kind:existing.kind_override,
+            seriesTitle:existing.series_title,season:existing.season,episode:existing.episode} : identity
+          try {
+            const metadata=await lookupFileMetadata(file,selected)
+            if (metadata) {enrich.run({path:file,kind:selected.kind,...metadata,genres:JSON.stringify(metadata.genres)}); enriched++}
+          } catch {}
         }
         if (onProgress) {
           const saved=findMedia.get(file) as {poster:string|null}|undefined
@@ -182,6 +176,12 @@ async function scanDirectories(directories:string[],onProgress?:(progress:ScanPr
     onProgress?.({phase:'complete',current:files.length,total:files.length,percent:100,found,enriched})
     return result
   }finally{if(!lockAcquired)scanRunning=false}
+}
+
+export async function withLibraryFiles<T>(work:()=>Promise<T>) {
+  if (scanRunning) throw new Error('Une opération sur la médiathèque est en cours. Réessayez après sa fin.')
+  scanRunning = true
+  try { return await work() } finally { scanRunning = false }
 }
 
 export function isLibraryScanRunning(){return scanRunning}

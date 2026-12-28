@@ -6,7 +6,7 @@ import {db} from './db.js'
 import {playbackMode, type Track} from './video-stream.js'
 
 const run = promisify(execFile)
-type Probe = {version: number; tracks: Track[]; duration: number}
+type Probe = {version: number; tracks: Track[]; duration: number; title:string}
 const pending = new Map<string, Promise<Probe>>()
 
 export async function inspectFile(file: string, force=false): Promise<Probe> {
@@ -14,16 +14,16 @@ export async function inspectFile(file: string, force=false): Promise<Probe> {
   const row = db.prepare('SELECT payload FROM file_probes WHERE path=? AND size=? AND mtime=?').get(file, size, mtimeMs) as {payload: string} | undefined
   if (row && !force) {
     const cached: Probe = JSON.parse(row.payload)
-    if (cached.version === 2) return cached
+    if (cached.version === 3) return cached
   }
   const key = JSON.stringify([file, size, mtimeMs])
   const existing = pending.get(key)
   if (existing) return existing
   const task = run('ffprobe', ['-v', 'error', '-show_entries',
-    'format=duration:stream=index,codec_type,codec_name,pix_fmt,width,height,channels,channel_layout:stream_disposition=attached_pic:stream_tags=language,title',
+    'format=duration:format_tags=title:stream=index,codec_type,codec_name,pix_fmt,width,height,channels,channel_layout:stream_disposition=attached_pic:stream_tags=language,title',
     '-of', 'json', file], {timeout: 15000}).then(({stdout}) => {
     const data = JSON.parse(stdout)
-    const info: Probe = {version: 2, tracks: data.streams || [], duration: Math.round(Number(data.format?.duration) || 0)}
+    const info: Probe = {version: 3, title: String(data.format?.tags?.title || '').trim(), tracks: data.streams || [], duration: Math.round(Number(data.format?.duration) || 0)}
     db.prepare('INSERT OR REPLACE INTO file_probes(path,size,mtime,payload) VALUES(?,?,?,?)').run(file, size, mtimeMs, JSON.stringify(info))
     return info
   }).finally(() => pending.delete(key))

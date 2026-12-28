@@ -252,6 +252,7 @@ button:focus-visible,a:focus-visible,input:focus-visible,select:focus-visible,[d
 .resume-hero .hero-copy { min-width:0; }
 .resume-hero .hero-resume-progress { max-width:100%; }
 .file-details { display:flex; flex-wrap:wrap; gap:8px 18px; margin:12px 0; color:#e4e9ef; font-size:clamp(14px,1.15vw,19px); }
+.file-details .file-name { flex-basis:100%; overflow-wrap:anywhere; }
 .file-details b { color:#abbaca; margin-right:4px; }
 .episode-management-row > .file-details { grid-column:1/-1; margin:0 0 10px; padding:12px 16px; background:#15202e; border-radius:8px; }
 @media(max-width:600px) {

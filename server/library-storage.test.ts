@@ -54,3 +54,28 @@ it('conserve la fiche et la progression au débranchement et retrouve le même �
   expect(row()).toEqual({id,available:1,disk_offline:0})
   expect(database.db.prepare('SELECT position FROM progress WHERE media_id=?').get(id)).toEqual({position:25})
 })
+
+it('retrouve le film avec le titre et l’année du dossier après un échec sur le nom de fichier',async()=>{
+  const folder=path.join(dir,'Une.Histoire.2020.1080p')
+  await fs.mkdir(folder)
+  const file=path.join(folder,'00042.mkv')
+  await fs.writeFile(file,'video')
+  vi.stubEnv('OMDB_API_KEY','test')
+  const queries:URL[]=[]
+  const fetch=vi.spyOn(globalThis,'fetch').mockImplementation(async input=>{
+    const url=new URL(String(input))
+    queries.push(url)
+    return Response.json(url.searchParams.get('t')==='Une Histoire' ?
+      {Response:'True',Title:'Une Histoire',Year:'2020',Plot:'Un récit.'} : {Response:'False'})
+  })
+  try {
+    expect(await scanner.scanMountedDrive(folder)).toMatchObject({enriched:1})
+    expect(queries[0].searchParams.get('t')).toBe('00042')
+    expect(queries.at(-1)?.searchParams.get('y')).toBe('2020')
+    const row=database.db.prepare('SELECT id,title FROM media WHERE path=?').get(file) as {id:number;title:string}
+    expect(row.title).toBe('Une Histoire')
+    database.db.prepare("UPDATE media SET title='00042' WHERE id=?").run(row.id)
+    const {forceEnrichMedia}=await import('./enrichment.js')
+    expect(await forceEnrichMedia(row.id)).toMatchObject({title:'Une Histoire'})
+  } finally {fetch.mockRestore()}
+})

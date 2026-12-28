@@ -1,7 +1,7 @@
 import path from 'node:path'
 import {db, getSetting} from './db.js'
 import {isLibraryScanRunning, scanDownloadedContent} from './scanner.js'
-import {listTorrents} from './torrents.js'
+import {listTorrents,relocateOverflow} from './torrents.js'
 import {isPlaybackActive} from './playback-state.js'
 import {isUiIdle} from './activity-state.js'
 
@@ -24,10 +24,13 @@ let running=false,lastError=''
 const retryAfter=new Map<string,number>()
 
 export async function importCompletedTorrents(){
-  if(running||isLibraryScanRunning()||isPlaybackActive()||!isUiIdle())return
+  if(running)return
   running=true
   try{
-    const completed=completedMoodflixTorrents(await listTorrents() as CompletedTorrent[])
+    const items = await listTorrents()
+    await relocateOverflow(items)
+    if (isLibraryScanRunning() || isPlaybackActive() || !isUiIdle()) return
+    const completed=completedMoodflixTorrents(items as CompletedTorrent[])
     const imported=db.prepare('SELECT 1 FROM torrent_imports WHERE hash=?'),save=db.prepare('INSERT OR REPLACE INTO torrent_imports(hash,content_path) VALUES(?,?)')
     const availablePaths=(db.prepare('SELECT path FROM media WHERE available=1 AND path IS NOT NULL').all() as {path:string}[]).map(item=>item.path)
     const torrent=completed.find(item=>{
